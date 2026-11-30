@@ -1,5 +1,5 @@
 {
-  "latestVersion": "1.0.9",
-  "downloadUrl": "https://static.wxxydouge.icu/static/xiyuan-pocket-v1.0.9.apk",
-  "notes": "开源版 1.0.9（破坏性更新）：隐私性极大提升。新增实验课一键导入、学生手册、倒数日；重做成绩页、桌面小组件与设置页；待办、通知、课表大量修复。"
+  "latestVersion": "1.1.0",
+  "downloadUrl": "https://static.wxxydouge.icu/static/xiyuan-pocket-v1.1.0.apk",
+  "notes": "1.1.0 更新：空教室查询、图书馆云打印（校外可用）、班级课表一人上传全班复用、实验课导入体验优化，并修复了一批已知问题。"
 }
