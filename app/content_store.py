@@ -21,7 +21,13 @@ from typing import Any
 from . import content
 from . import security
 
-NAMES: tuple[str, ...] = ("app_release", "messages", "school_calendar", "exam_papers")
+NAMES: tuple[str, ...] = (
+    "app_release",
+    "messages",
+    "school_calendar",
+    "exam_papers",
+    "invite_info",
+)
 MAX_BYTES = 512 * 1024
 HISTORY_KEEP = 20
 _VERSION_RE = re.compile(r"^\d+\.\d+\.\d+([+\-][A-Za-z0-9.\-]+)?$")
@@ -53,8 +59,43 @@ def validate(name: str, data: Any) -> None:
         _validate_calendar(data)
     elif name == "exam_papers":
         _validate_papers(data)
+    elif name == "invite_info":
+        _validate_invite_info(data)
     else:
         raise ContentError("不支持的内容类型")
+
+
+def _validate_invite_info(data: Any) -> None:
+    """邀请页文案与福利条目。
+
+    这两个东西改的是「给用户看的承诺」，所以限得比别的严一点：
+    横幅 60 字以内（一行放不下就会换行挤扁），福利最多 12 条，
+    标题 40 字、正文 160 字 —— 超了就是写多了，不是配置出错。
+    """
+    root = _require_dict(data)
+    banner = root.get("banner", "")
+    if not isinstance(banner, str):
+        raise ContentError("banner 必须是字符串")
+    if len(banner) > 60:
+        raise ContentError("banner 不能超过 60 个字")
+    perks = root.get("perks", [])
+    if not isinstance(perks, list):
+        raise ContentError("perks 必须是数组")
+    if len(perks) > 12:
+        raise ContentError("福利最多 12 条")
+    for i, item in enumerate(perks):
+        if not isinstance(item, dict):
+            raise ContentError(f"第 {i + 1} 条福利必须是对象")
+        title = item.get("title", "")
+        detail = item.get("detail", "")
+        if not isinstance(title, str) or not title.strip():
+            raise ContentError(f"第 {i + 1} 条福利缺少标题")
+        if len(title) > 40:
+            raise ContentError(f"第 {i + 1} 条福利标题不能超过 40 个字")
+        if not isinstance(detail, str):
+            raise ContentError(f"第 {i + 1} 条福利正文必须是字符串")
+        if len(detail) > 160:
+            raise ContentError(f"第 {i + 1} 条福利正文不能超过 160 个字")
 
 
 def _require_dict(data: Any) -> dict:

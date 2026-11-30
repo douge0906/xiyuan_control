@@ -1705,6 +1705,25 @@ _INVITE_CODE_LEN = 8
 _INVITE_SOURCES = {"share", "manual_code", "link"}
 _INVITE_ACTIONS = {"course_import", "grade_query"}
 _INVITE_BIND_WINDOW = 3600
+
+# 邀请页的横幅与福利条目：2026-11-30 起由 `content/invite_info.json` 下发，
+# 改文案/加福利不用发版。文件缺失或格式不对时退回下面这份默认值 ——
+# 绝对不能因为运营文件写坏就让邀请页空着。
+_INVITE_DEFAULT_BANNER = "累计邀请 10 位新同学，可获 1 个月 QQ SVIP，先到先得"
+_INVITE_DEFAULT_PERKS: tuple[dict[str, str], ...] = (
+    {
+        "title": "每位新同学，每日下载额度 +10 次",
+        "detail": "对方填你的邀请码并完成绑定就生效，第二天零点重新计算。",
+    },
+    {
+        "title": "累计 10 位，1 个月 QQ SVIP",
+        "detail": "名额有限，先到先得。达标后在邀请页看到提示，联系开发者领取。",
+    },
+    {
+        "title": "每拉 1 位，可免费帮做 2 门网课",
+        "detail": "没有上限：拉 5 位就是 10 门。需要提供课程平台与账号，由开发者人工处理。",
+    },
+)
 _INVITE_BIND_MAX = 8
 # 「新用户」的圈定窗口：账号在控制端首次登记后多少天内仍算新同学。
 # 3 天（2026-11-26 同学确认）：只留给「刚装完就填码」这一种，
@@ -1745,17 +1764,59 @@ def _new_invite_code(conn) -> str:
     return "".join(secrets.choice(_INVITE_ALPHABET) for _ in range(_INVITE_CODE_LEN))
 
 
+def _invite_info(cfg: Config) -> tuple[str, list[dict[str, str]]]:
+    """读 `content/invite_info.json`；读不到/不合格就用默认值。"""
+    banner = _INVITE_DEFAULT_BANNER
+    perks: list[dict[str, str]] = [dict(x) for x in _INVITE_DEFAULT_PERKS]
+    try:
+        data = content.load(cfg.content_dir, "invite_info")
+    except OSError:
+        data = None
+    if not isinstance(data, dict):
+        return banner, perks
+    raw_banner = data.get("banner")
+    if isinstance(raw_banner, str) and raw_banner.strip():
+        banner = raw_banner.strip()[:60]
+    raw_perks = data.get("perks")
+    if isinstance(raw_perks, list):
+        cleaned: list[dict[str, str]] = []
+        for item in raw_perks[:12]:
+            if not isinstance(item, dict):
+                continue
+            title = item.get("title")
+            if not isinstance(title, str) or not title.strip():
+                continue
+            detail = item.get("detail")
+            cleaned.append(
+                {
+                    "title": title.strip()[:40],
+                    "detail": detail.strip()[:160] if isinstance(detail, str) else "",
+                }
+            )
+        # 显式空列表是合法配置（活动暂停），只在解析出东西时才覆盖默认值。
+        if cleaned:
+            perks = cleaned
+    return banner, perks
+
+
 @router.get("/api/v1/invite/config")
 def invite_config(
     request: Request,
     authorization: str | None = Header(default=None),
 ) -> dict[str, Any]:
-    """活动/彩蛋开关；设备鉴权可选，客户端在拉取失败时按保守默认处理。"""
+    """活动/彩蛋开关 + 横幅文案 + 福利条目。
+
+    设备鉴权可选；客户端拉取失败时按自己的兜底文案显示，所以这里
+    任何异常都不抛，退回默认值。
+    """
     cfg: Config = config(request)
+    banner, perks = _invite_info(cfg)
     return {
         "active": cfg.invite_active,
         "egg_enabled": cfg.egg_enabled,
         "actions": sorted(_INVITE_ACTIONS),
+        "banner": banner,
+        "perks": perks,
     }
 
 

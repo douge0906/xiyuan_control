@@ -28,7 +28,7 @@ from .config import Config
 from .privacy import PRIVACY_HTML
 from .security import iso as iso_now
 
-APP_VERSION = "0.6.8"
+APP_VERSION = "0.6.9"
 
 logger = logging.getLogger("xiyuan_control")
 

@@ -455,6 +455,7 @@ ADMIN_HTML = r"""<!doctype html>
           <button data-content="messages">公告<small id="cv-messages">—</small></button>
           <button data-content="school_calendar">校历<small id="cv-school_calendar">—</small></button>
           <button data-content="exam_papers">试卷库<small id="cv-exam_papers">—</small></button>
+          <button data-content="invite_info">邀请福利<small id="cv-invite_info">—</small></button>
         </div>
         <div id="contentEditor"></div>
         <div id="contentHistory"></div>
@@ -992,7 +993,7 @@ async function loadAudit(){
 
 const CONTENT_LABELS = {
   app_release: '版本发布', messages: '公告',
-  school_calendar: '校历', exam_papers: '试卷库',
+  school_calendar: '校历', exam_papers: '试卷库', invite_info: '邀请福利',
 };
 let CONTENT_NAME = 'app_release';
 let MESSAGES = [];
