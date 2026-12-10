@@ -327,6 +327,53 @@ CREATE TABLE IF NOT EXISTS timetable_publish_jobs (
 );
 CREATE INDEX IF NOT EXISTS idx_tt_jobs_status
     ON timetable_publish_jobs(status, next_run_at);
+
+-- 五子棋联机房间（2026-12-11）。
+-- 房间是一次性的：finished 后由 host 重开或整间过期清理，不做长期排行榜。
+CREATE TABLE IF NOT EXISTS gomoku_rooms (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    code          TEXT NOT NULL UNIQUE,
+    host_device   INTEGER NOT NULL,
+    name          TEXT NOT NULL DEFAULT '',
+    password_hash TEXT NOT NULL DEFAULT '',
+    board_size    INTEGER NOT NULL DEFAULT 15,
+    status        TEXT NOT NULL DEFAULT 'waiting',
+    turn          INTEGER NOT NULL DEFAULT 1,
+    winner        INTEGER NOT NULL DEFAULT 0,
+    version       INTEGER NOT NULL DEFAULT 1,
+    created_at    TEXT NOT NULL,
+    updated_at    TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS gomoku_players (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    room_id    INTEGER NOT NULL,
+    device_id  INTEGER NOT NULL,
+    nickname   TEXT NOT NULL,
+    seat       INTEGER NOT NULL,
+    ready      INTEGER NOT NULL DEFAULT 0,
+    joined_at  TEXT NOT NULL,
+    last_seen  TEXT NOT NULL,
+    UNIQUE (room_id, device_id)
+);
+
+CREATE TABLE IF NOT EXISTS gomoku_moves (
+    id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    room_id   INTEGER NOT NULL,
+    seq       INTEGER NOT NULL,
+    x         INTEGER NOT NULL,
+    y         INTEGER NOT NULL,
+    seat      INTEGER NOT NULL,
+    played_at TEXT NOT NULL,
+    UNIQUE (room_id, seq)
+);
+
+CREATE INDEX IF NOT EXISTS idx_gomoku_rooms_status
+    ON gomoku_rooms(status, updated_at);
+CREATE INDEX IF NOT EXISTS idx_gomoku_players_room
+    ON gomoku_players(room_id);
+CREATE INDEX IF NOT EXISTS idx_gomoku_moves_room
+    ON gomoku_moves(room_id, seq);
 """
 
 

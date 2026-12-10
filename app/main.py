@@ -20,6 +20,7 @@ from . import (
     course_ocr,
     db,
     dorm_proxy,
+    gomoku,
     resource_link,
     timetables,
     webproxy,
@@ -84,6 +85,8 @@ app.include_router(course_ocr.router)
 # 班级课表在线库（2026-11-25）：同学上传本班课表 → 审核 → 发布 → 别人直接导入。
 # 独立模块、独立前缀 /api/v1/timetables 与 /admin/timetables，不碰 api.py 既有路由。
 app.include_router(timetables.router)
+# 五子棋联机：房间码 / 大厅 / 密码 / 落子同步，独立前缀 /api/v1/gomoku。
+app.include_router(gomoku.router)
 
 
 @app.on_event("startup")
