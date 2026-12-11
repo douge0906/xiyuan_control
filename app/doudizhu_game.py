@@ -152,7 +152,7 @@ class Room:
         if None not in self.players:
             raise GameError("full")
         seat = self.players.index(None)
-        self.players[seat] = Player(device, name, now)
+        self.players[seat] = Player(device, name, now, ready=seat == 0)
         self.version += 1
         return seat
 
@@ -161,6 +161,23 @@ class Room:
             self.abort("left")
         self.players[seat] = None
         self.version += 1
+
+    def promote_next_host(self):
+        seated = [p for p in self.players[1:] if p]
+        self.players = seated + [None] * (3 - len(seated))
+        self.reopen()
+        if seated:
+            self.round.reason = "host_changed"
+        self.version += 1
+
+    def reopen(self):
+        self.round = Round()
+        for i, p in enumerate(self.players):
+            if p:
+                p.ready = i == 0
+                p.hand = []
+                p.plays = 0
+                p.action = None
 
     def pause(self, now: int) -> int | None:
         ages = [now - p.seen for p in self.players if p]
@@ -204,13 +221,7 @@ class Room:
         elif action == "again":
             if seat != 0 or phase not in ("finished", "aborted"):
                 raise GameError("stage")
-            self.round = Round()
-            for i, p in enumerate(self.players):
-                if p:
-                    p.ready = i == 0
-                    p.hand = []
-                    p.plays = 0
-                    p.action = None
+            self.reopen()
         elif action in ("bid", "play", "pass"):
             if phase != ("bidding" if action == "bid" else "playing"):
                 raise GameError("stage")

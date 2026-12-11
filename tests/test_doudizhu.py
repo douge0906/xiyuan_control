@@ -142,6 +142,48 @@ class DoudizhuTest(unittest.TestCase):
         self.assertEqual(sorted(r.status_code for r in responses), [200, 200, 409, 409])
         self.assertEqual(sorted(r.json()["room"]["you"] for r in responses if r.is_success), [1, 2])
 
+    def lobby(self, device):
+        response = self.client.get(
+            f"{BASE}/rooms", headers={"Authorization": f"Device local-test-{device}"}
+        )
+        self.assertEqual(response.status_code, 200)
+        return response.json()["rooms"]
+
+    def test_public_lobby_and_permanent_official_table(self):
+        code = self.request(1, name="玩家1").json()["code"]
+        public = self.lobby(2)
+        self.assertEqual([(r["code"], r["players"]) for r in public], [
+            (doudizhu.OFFICIAL, 0), (code, 1),
+        ])
+        self.assertTrue(public[0]["official"])
+        self.assertEqual(public[1]["hostName"], "玩家1")
+        self.assertNotIn("hand", public[1])
+        for player in (2, 3):
+            self.room(self.request(player, "join", code=code, name=f"玩家{player}"))
+        self.assertEqual(len(self.lobby(4)), 1)
+        self.assertTrue(self.lobby(2)[1]["joined"])
+        self.assertFalse(self.lobby(2)[1]["canJoin"])
+
+        official = doudizhu.OFFICIAL
+        owner = self.room(self.request(1, "join", code=official, name="玩家1"))
+        self.assertTrue(owner["players"][0]["ready"])
+        for player in (2, 3):
+            joined = self.room(self.request(player, "join", code=official, name=f"玩家{player}"))
+            state = self.room(self.request(player, "ready", code=official, version=joined["version"]))
+        started = self.room(self.request(1, "start", code=official, version=state["version"]))
+        self.assertEqual(started["phase"], "bidding")
+        self.assertEqual(self.lobby(4)[0]["players"], 3)
+        self.assertFalse(self.lobby(4)[0]["canJoin"])
+        self.assertTrue(self.request(1, "leave", code=official).json()["left"])
+        successor = self.room(self.request(2, code=official))
+        self.assertEqual((successor["you"], successor["phase"], successor["hand"]), (0, "lobby", []))
+        self.assertEqual(successor["reason"], "host_changed")
+        self.room(self.request(4, "join", code=official, name="玩家4"))
+        self.clock.return_value = 1070
+        self.assertEqual(self.lobby(5)[0]["players"], 0)
+        newcomer = self.room(self.request(5, "join", code=official, name="玩家5"))
+        self.assertEqual((newcomer["you"], newcomer["phase"]), (0, "lobby"))
+
     def test_reconnect_pause_expiry_and_expired_host(self):
         code, state = self.start()
         self.clock.return_value = 1008
