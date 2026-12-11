@@ -20,6 +20,7 @@ from . import (
     course_ocr,
     db,
     dorm_proxy,
+    doudizhu,
     gomoku,
     resource_link,
     timetables,
@@ -45,6 +46,7 @@ cfg = Config()
 db.init(cfg.db_path)
 app.state.config = cfg
 app.state.db = db.DB(cfg.db_path)
+doudizhu.init(app.state.db)
 
 # 资源发布由独立的 resource_worker 进程消费 outbox；Web 进程不再在启动时
 # 起 daemon 线程补传历史文件，避免重启/部署丢任务、上传占线程。
@@ -87,6 +89,7 @@ app.include_router(course_ocr.router)
 app.include_router(timetables.router)
 # 五子棋联机：房间码 / 大厅 / 密码 / 落子同步，独立前缀 /api/v1/gomoku。
 app.include_router(gomoku.router)
+app.include_router(doudizhu.router)
 
 
 @app.on_event("startup")
