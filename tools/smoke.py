@@ -187,7 +187,9 @@ def main() -> None:
     print("== 13. 内容管理 ==")
     status, body = call("GET", "/admin/content", headers=admin_headers)
     print("  ", status, [x["name"] for x in body.get("items", [])])
-    assert status == 200 and len(body["items"]) == 4
+    assert status == 200
+    assert {"app_release", "messages", "school_calendar", "exam_papers",
+            "invite_info", "contributors"} <= {item["name"] for item in body["items"]}
     status, body = call("GET", "/admin/content/app_release", headers=admin_headers)
     print("   读取版本发布:", status, body.get("version"))
     assert status == 200 and "data" in body
