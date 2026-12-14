@@ -1313,6 +1313,8 @@ async def create_resource_upload(
         fail(400, "upload_failed", "文件保存失败，请检查大小与格式")
 
     # 审核通过前不发布；审核动作会把 publish job 写入 outbox，由独立 worker 消费。
+    notify.submission(cfg.feedback_showdoc_token, "resource", number=upload_id,
+                      stamp=stamp, count=len(saved))
     return {"ok": True, "id": upload_id, "status": "pending", "time": stamp}
 
 
@@ -1463,13 +1465,16 @@ async def create_resource_report(
         ).fetchone()
         if duplicate is not None:
             return {"ok": True, "id": duplicate["id"], "duplicate": True}
+        stamp = security.iso()
         cur = conn.execute(
             """INSERT INTO resource_reports
                (upload_id, file_id, device_id, reason, detail, status, created_at)
                VALUES (?, ?, ?, ?, ?, 'pending', ?)""",
-            (upload_id, file_id, device["id"], reason, detail, security.iso()),
+            (upload_id, file_id, device["id"], reason, detail, stamp),
         )
         report_id = cur.lastrowid
+    notify.submission(config(request).feedback_showdoc_token, "report",
+                      number=report_id, reason=reason, stamp=stamp)
     return {"ok": True, "id": report_id, "duplicate": False}
 
 
@@ -2194,16 +2199,20 @@ async def submit_app_rating(
     with db(request) as conn:
         # 同一用户 + 同一版本 + 同一平台只保留最后一次评分：
         # 重复提交（重试、旧客户端补报）不会把平均分刷高。
-        conn.execute(
+        changed = conn.execute(
             """INSERT INTO app_ratings
                (user_id, device_id, rating, app_version, platform, created_at)
                VALUES (?, ?, ?, ?, ?, ?)
                ON CONFLICT(user_id, app_version, platform) DO UPDATE SET
                  rating = excluded.rating,
                  device_id = excluded.device_id,
-                 created_at = excluded.created_at""",
+                 created_at = excluded.created_at
+               WHERE app_ratings.rating != excluded.rating""",
             (sess["user_id"], sess.get("device_id"), rating,
              app_version, platform, stamp),
-        )
+        ).rowcount
+    if changed:
+        notify.submission(config(request).feedback_showdoc_token, "rating",
+                          number=rating, stamp=stamp)
 
     return {"ok": True}

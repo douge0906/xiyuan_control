@@ -27,7 +27,7 @@ from typing import Any
 
 from fastapi import APIRouter, Header, Query, Request
 
-from . import security, timetable_jobs
+from . import notify, security, timetable_jobs
 from .admin import audit, require_admin
 from .api import config, db, fail, require_device
 from .db import DB
@@ -568,6 +568,9 @@ async def create_upload(
             # （写进去就等于把这些信息又存了一份）。
             audit(conn, "timetable_personal_flagged", f"upload_id={upload_id}")
 
+    if not data["personal_flag"]:
+        notify.submission(config(request).feedback_showdoc_token, "timetable",
+                          number=upload_id, count=len(data["courses"]), stamp=stamp)
     return {"success": True, "data": {
         "id": upload_id,
         "version": version,
@@ -676,6 +679,9 @@ async def resubmit_upload(
             "SELECT version FROM timetable_uploads WHERE id = ?", (upload_id,)
         ).fetchone()["version"])
 
+    if not data["personal_flag"]:
+        notify.submission(config(request).feedback_showdoc_token, "resubmit",
+                          number=upload_id, count=len(data["courses"]), stamp=stamp)
     return {"success": True, "data": {
         "id": upload_id, "version": version, "status": "pending",
         "created_at": stamp,
