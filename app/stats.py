@@ -193,6 +193,47 @@ def series(conn: sqlite3.Connection, days: int = 30) -> list[dict[str, Any]]:
     return out
 
 
+def hourly(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    """当天 0–23 点的活跃用户曲线：每小时去重，并给出从 0 点起的累计值。
+
+    口径与 DAU 相同：能对上用户按用户，否则按设备。
+    ``active`` 是这一小时的人数；``cumulative`` 是当天 0 点到该小时的去重总人数
+    （同一用户跨小时只算一次），因此累计值单调不减，23 点即当天日活。
+    过了零点自然从 0 重新累计。``current`` 标出此刻所在的小时。
+    """
+    now = security.now()
+    day = now.strftime("%Y-%m-%d")
+    rows = conn.execute(
+        """SELECT dh.hour AS hour,
+                  CASE WHEN du.user_id IS NOT NULL
+                       THEN 'u' || du.user_id
+                       ELSE 'd' || dh.device_id END AS who
+             FROM device_hours dh
+             JOIN devices d ON d.id = dh.device_id AND d.status != 'removed'
+             LEFT JOIN """ + _DEVICE_USER + """ du ON du.device_id = dh.device_id
+            WHERE dh.hour >= ? AND dh.hour <= ?
+            GROUP BY dh.hour, who""",
+        (f"{day}T00", f"{day}T23"),
+    ).fetchall()
+    per_hour: dict[str, set[str]] = {}
+    for row in rows:
+        per_hour.setdefault(row["hour"], set()).add(row["who"])
+    seen: set[str] = set()
+    out: list[dict[str, Any]] = []
+    for h in range(24):
+        key = f"{day}T{h:02d}"
+        here = per_hour.get(key, set())
+        seen |= here
+        out.append({
+            "hour": key,
+            "label": f"{h:02d}:00",
+            "active": len(here),
+            "cumulative": len(seen),
+            "current": h == now.hour,
+        })
+    return out
+
+
 def devices(conn: sqlite3.Connection, query: str = "", limit: int = 50,
             include_removed: bool = False) -> list[dict[str, Any]]:
     # 2026-11-01 设备去重：status 多了一个 'removed'（归档的重复设备）。

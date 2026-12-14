@@ -27,6 +27,7 @@ NAMES: tuple[str, ...] = (
     "school_calendar",
     "exam_papers",
     "invite_info",
+    "contributors",
 )
 MAX_BYTES = 512 * 1024
 HISTORY_KEEP = 20
@@ -61,8 +62,26 @@ def validate(name: str, data: Any) -> None:
         _validate_papers(data)
     elif name == "invite_info":
         _validate_invite_info(data)
+    elif name == "contributors":
+        _validate_contributors(data)
     else:
         raise ContentError("不支持的内容类型")
+
+
+def _validate_contributors(data: Any) -> None:
+    """贡献者名单：按展示顺序排列的 [{name, note?}]。"""
+    items = _require_list(data)
+    if len(items) > 100:
+        raise ContentError("贡献者最多 100 人")
+    for index, item in enumerate(items, 1):
+        if not isinstance(item, dict):
+            raise ContentError(f"第 {index} 位贡献者必须是对象")
+        name = str(item.get("name") or "").strip()
+        note = str(item.get("note") or "").strip()
+        if not name or len(name) > 40:
+            raise ContentError(f"第 {index} 位贡献者名字为空或过长")
+        if len(note) > 80:
+            raise ContentError(f"第 {index} 位贡献者备注过长（最多 80 字）")
 
 
 def _validate_invite_info(data: Any) -> None:

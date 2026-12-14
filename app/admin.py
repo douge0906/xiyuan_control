@@ -68,6 +68,17 @@ def metrics_series(
         return {"days": days, "items": stats.series(conn, days)}
 
 
+@router.get("/admin/metrics/hourly")
+def metrics_hourly(
+    request: Request,
+    authorization: str | None = Header(default=None),
+) -> dict[str, Any]:
+    """当天 0 点起的活跃用户累计曲线（去重口径与 DAU 相同，过零点重置）。"""
+    require_admin(request, authorization)
+    with db(request) as conn:
+        return {"items": stats.hourly(conn)}
+
+
 @router.get("/admin/metrics/breakdown")
 def metrics_breakdown(
     request: Request,

@@ -402,9 +402,18 @@ ADMIN_HTML = r"""<!doctype html>
       </div>
       <div class="panel">
         <div class="hd"><h3>近 30 天日活（DAU）趋势</h3></div>
-        <svg id="dauLine" class="line-chart" viewBox="0 0 300 120" preserveAspectRatio="none"></svg>
+        <svg id="dauLine" class="line-chart" viewBox="0 0 300 120" preserveAspectRatio="none"
+             role="img" aria-label="近 30 天日活折线图"></svg>
         <div class="legend">
           <span><i class="dot" style="background:var(--accent)"></i>日活用户（去重）</span>
+        </div>
+      </div>
+      <div class="panel">
+        <div class="hd"><h3>今日活跃用户（累计）</h3><span id="hourlyMeta" class="muted">—</span></div>
+        <svg id="hourlyLine" class="line-chart" viewBox="0 0 300 120" preserveAspectRatio="none"
+             role="img" aria-label="今天从 0 点起的活跃用户累计折线图"></svg>
+        <div class="legend">
+          <span><i class="dot" style="background:var(--accent)"></i>累计活跃用户（去重）</span>
         </div>
       </div>
       <div class="cols">
@@ -456,6 +465,7 @@ ADMIN_HTML = r"""<!doctype html>
           <button data-content="school_calendar">校历<small id="cv-school_calendar">—</small></button>
           <button data-content="exam_papers">试卷库<small id="cv-exam_papers">—</small></button>
           <button data-content="invite_info">邀请福利<small id="cv-invite_info">—</small></button>
+          <button data-content="contributors">贡献者<small id="cv-contributors">—</small></button>
         </div>
         <div id="contentEditor"></div>
         <div id="contentHistory"></div>
@@ -742,9 +752,14 @@ async function boot(){
     renderCards(ov);
     renderBars('versions', ov.versions);
     renderBars('platforms', ov.platforms);
-    const s = await api('/admin/metrics/series?days=30');
+    const [s, h] = await Promise.all([
+      api('/admin/metrics/series?days=30'),
+      // 小时曲线是锦上添花：接口坏了也要让其它面板正常显示，不能把整个控制台判成“密钥不对”。
+      api('/admin/metrics/hourly').catch(() => ({items: []})),
+    ]);
     renderChart(s.items);
     renderDauLine(s.items);
+    renderHourlyLine(h.items);
     try {
       const r = await api('/admin/metrics/ratings');
       renderRatings(r);
@@ -795,26 +810,86 @@ function renderChart(items){
   }).join('');
 }
 
-/// 近 30 天日活（DAU，去重用户）折线图：纯 SVG，不引外部图表库。
-function renderDauLine(items){
-  const svg = $('dauLine');
+/// 纯 SVG 折线图，不引外部图表库；日活与小时活跃共用。
+/// 用 createElementNS 逐节点构建，不依赖 svg.innerHTML（部分旧浏览器不支持）。
+/// xLabels 与 vals 等长，元素为 null 表示该点不标时间。
+function drawLine(svgId, vals, titles, xLabels){
+  const svg = $(svgId);
   if(!svg) return;
-  if(!items || !items.length){
-    svg.innerHTML = '<text x="150" y="60" text-anchor="middle" fill="#9CA3AF" font-size="12">暂无数据</text>';
+  const NS = 'http://www.w3.org/2000/svg';
+  const mk = (tag, attrs) => {
+    const el = document.createElementNS(NS, tag);
+    for(const [k, v] of Object.entries(attrs)) el.setAttribute(k, v);
+    return el;
+  };
+  while(svg.firstChild) svg.removeChild(svg.firstChild);
+  const maxVal = vals.length ? Math.max(...vals) : 0;
+  if(!vals.length || maxVal === 0){
+    const t = mk('text', {x: 150, y: 60, 'text-anchor': 'middle',
+                         fill: '#9CA3AF', 'font-size': 12});
+    t.textContent = '暂无数据';
+    svg.appendChild(t);
     return;
   }
   const W = 300, H = 120, pad = 8;
-  const vals = items.map(i => Number(i.activeDevices) || 0);
-  const max = Math.max(1, ...vals);
+  const bottom = xLabels ? 20 : pad;
+  const y0 = H - bottom;
+  const max = Math.max(1, maxVal);
   const n = vals.length;
   const px = i => n === 1 ? W / 2 : pad + i * (W - 2 * pad) / (n - 1);
-  const py = v => H - pad - (v / max) * (H - 2 * pad);
+  const py = v => y0 - (v / max) * (y0 - pad);
   const pts = vals.map((v, i) => `${px(i).toFixed(1)},${py(v).toFixed(1)}`);
-  const area = `M${pad},${H - pad} L` + pts.join(' L') + ` L${W - pad},${H - pad} Z`;
-  const dots = vals.map((v, i) =>
-    `<circle class="pt" cx="${px(i).toFixed(1)}" cy="${py(v).toFixed(1)}" r="2.5">` +
-    `<title>${items[i].day} · 日活 ${v}</title></circle>`).join('');
-  svg.innerHTML = `<path class="area" d="${area}"/><polyline class="line" points="${pts.join(' ')}"/>${dots}`;
+  const area = `M${pad},${y0} L` + pts.join(' L') + ` L${W - pad},${y0} Z`;
+  svg.appendChild(mk('path', {class: 'area', d: area}));
+  svg.appendChild(mk('polyline', {class: 'line', points: pts.join(' ')}));
+  vals.forEach((v, i) => {
+    const dot = mk('circle', {class: 'pt', cx: px(i).toFixed(1),
+                              cy: py(v).toFixed(1), r: 2.5});
+    const title = mk('title', {});
+    title.textContent = titles[i];
+    dot.appendChild(title);
+    svg.appendChild(dot);
+  });
+  if(xLabels){
+    xLabels.forEach((label, i) => {
+      if(!label) return;
+      const t = mk('text', {x: px(i).toFixed(1), y: H - 4,
+                            'text-anchor': i === 0 ? 'start' : (i === n - 1 ? 'end' : 'middle'),
+                            fill: '#9CA3AF', 'font-size': 9});
+      t.textContent = label;
+      svg.appendChild(t);
+    });
+  }
+}
+
+/// 近 30 天日活（DAU，去重用户）。
+function renderDauLine(items){
+  const list = items || [];
+  const n = list.length;
+  const mid = Math.floor((n - 1) / 2);
+  drawLine('dauLine',
+    list.map(i => Number(i.activeDevices) || 0),
+    list.map(i => `${i.day} · 日活 ${i.activeDevices}`),
+    list.map((i, idx) => (idx === 0 || idx === mid || idx === n - 1)
+      ? i.day.slice(5) : null));
+}
+
+/// 今日活跃用户：从 0 点起累计去重，过零点自然重置。
+function renderHourlyLine(items){
+  const list = items || [];
+  const n = list.length;
+  const step = Math.max(1, Math.ceil(n / 6));
+  drawLine('hourlyLine',
+    list.map(i => Number(i.cumulative) || 0),
+    list.map(i => `${i.label} · 累计 ${i.cumulative}（本小时 ${i.active}）`),
+    list.map((i, idx) => idx % step === 0 ? i.label : null));
+  const meta = $('hourlyMeta');
+  if(!meta) return;
+  if(!list.length){ meta.textContent = '暂无数据'; return; }
+  const cur = list.find(i => i.current) || list[list.length - 1];
+  meta.textContent = cur.cumulative
+    ? `今日累计 ${cur.cumulative} · 本小时 ${cur.active}（进行中）`
+    : '今日暂无活跃';
 }
 
 function renderRatings(data){
@@ -994,9 +1069,11 @@ async function loadAudit(){
 const CONTENT_LABELS = {
   app_release: '版本发布', messages: '公告',
   school_calendar: '校历', exam_papers: '试卷库', invite_info: '邀请福利',
+  contributors: '贡献者',
 };
 let CONTENT_NAME = 'app_release';
 let MESSAGES = [];
+let CONTRIBUTORS = [];
 
 async function loadContent(){
   try{
@@ -1021,6 +1098,7 @@ async function openContent(name){
     const d = await api('/admin/content/' + name);
     if (name === 'app_release') renderRelease(d.data || {});
     else if (name === 'messages') renderMessages(Array.isArray(d.data) ? d.data : []);
+    else if (name === 'contributors') renderContributors(Array.isArray(d.data) ? d.data : []);
     else renderJson(name, d.data);
     await loadContentHistory(name);
   }catch(e){
@@ -1144,6 +1222,58 @@ function removeMessage(index){
 
 async function saveMessages(){
   await saveContent('messages', collectMessages());
+}
+
+function renderContributors(items){
+  CONTRIBUTORS = items.map(x => ({...x}));
+  $('contentEditor').innerHTML = `
+    <div class="editor-actions top"><span class="muted">共 ${CONTRIBUTORS.length} 人，按顺序出现在 App 片尾</span>
+      <button class="btn" onclick="addContributor()">新增贡献者</button>
+    </div>
+    <div id="contributorList">${CONTRIBUTORS.map(contributorRow).join('') || '<div class="empty">暂无贡献者</div>'}</div>
+    <div class="editor-actions"><span id="contentMsg" class="msg"></span>
+      <button class="btn primary-sm" onclick="saveContributors()">保存名单</button></div>`;
+}
+
+function contributorRow(c, i){
+  return `<div class="msg-item" data-index="${i}">
+    <div class="msg-head"><b>贡献者 ${i + 1}</b>
+      <button class="btn danger sm" onclick="removeContributor(${i})">删除</button></div>
+    <div class="form-grid">
+      <div><label class="field-label">名字</label>
+        <input class="input" data-f="name" value="${esc(c.name || '')}" placeholder="豆泡"></div>
+      <div><label class="field-label">备注（可选）</label>
+        <input class="input" data-f="note" value="${esc(c.note || '')}" placeholder="例如 设计"></div>
+    </div></div>`;
+}
+
+function collectContributors(){
+  return [...document.querySelectorAll('#contributorList .msg-item')].map(el => {
+    const val = f => el.querySelector('[data-f="' + f + '"]');
+    const name = val('name').value.trim();
+    const note = val('note').value.trim();
+    const item = {name};
+    if (note) item.note = note;
+    return item;
+  });
+}
+
+function addContributor(){
+  CONTRIBUTORS = collectContributors();
+  CONTRIBUTORS.push({name: '', note: ''});
+  renderContributors(CONTRIBUTORS);
+}
+
+function removeContributor(index){
+  CONTRIBUTORS = collectContributors();
+  CONTRIBUTORS.splice(index, 1);
+  renderContributors(CONTRIBUTORS);
+}
+
+async function saveContributors(){
+  const items = collectContributors().filter(x => x.name);
+  if (!items.length){ toast('至少保留一位贡献者', true); return; }
+  await saveContent('contributors', items);
 }
 
 function renderJson(name, data){

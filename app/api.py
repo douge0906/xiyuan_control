@@ -29,7 +29,7 @@ from fastapi import (APIRouter, File, Form, Header,
                      HTTPException, Query, Request, UploadFile)
 from fastapi.responses import FileResponse, RedirectResponse
 
-from . import content, edge_api, notify, resource_jobs, security
+from . import content, edge_api, notify, resource_jobs, security, weather
 from .config import Config
 from .db import DB
 from .object_storage import CosError, storage_for
@@ -65,9 +65,15 @@ def _bearer(authorization: str | None) -> str | None:
 
 
 def touch_device_day(conn, device_id: int) -> None:
+    now = security.now()
     conn.execute(
         "INSERT OR IGNORE INTO device_days (device_id, day) VALUES (?, ?)",
-        (device_id, security.today()),
+        (device_id, now.strftime("%Y-%m-%d")),
+    )
+    # 同一份时间戳顺带记小时活跃，供控制台的今日活跃曲线使用。
+    conn.execute(
+        "INSERT OR IGNORE INTO device_hours (device_id, hour) VALUES (?, ?)",
+        (device_id, now.strftime("%Y-%m-%dT%H")),
     )
 
 
@@ -580,6 +586,7 @@ def config_versions(
         "schoolCalendar": content.version(cfg.content_dir, "school_calendar"),
         "messages": content.version(cfg.content_dir, "messages"),
         "examPapers": content.version(cfg.content_dir, "exam_papers"),
+        "contributors": content.version(cfg.content_dir, "contributors"),
         "serverTime": security.iso(),
     }
 
@@ -595,6 +602,43 @@ def messages(
         "version": content.version(cfg.content_dir, "messages"),
         "items": content.load(cfg.content_dir, "messages") or [],
     }
+
+
+_CONTRIBUTORS_DEFAULT: list[dict[str, str]] = [
+    {"name": "豆泡"},
+    {"name": "盐泡"},
+]
+
+
+@router.get("/api/v1/contributors")
+def contributors(
+    request: Request,
+    authorization: str | None = Header(default=None),
+) -> dict[str, Any]:
+    """贡献者名单：控制台可编辑，未配置时回退到内置名单。"""
+    cfg: Config = config(request)
+    optional_device(request, authorization)
+    items = content.load(cfg.content_dir, "contributors")
+    return {
+        "version": content.version(cfg.content_dir, "contributors"),
+        "items": items if isinstance(items, list) and items else _CONTRIBUTORS_DEFAULT,
+    }
+
+
+@router.get("/api/v1/weather")
+def get_weather(
+    request: Request,
+    authorization: str | None = Header(default=None),
+) -> dict[str, Any]:
+    """天气代理（Open-Meteo + 10 分钟缓存）。
+
+    客户端拿不到时自行回退直连；这里失败只在没有缓存时返回 502。
+    """
+    optional_device(request, authorization)
+    try:
+        return weather.fetch()
+    except weather.WeatherError:
+        fail(502, "weather_unavailable", "天气服务暂时不可用，请稍后重试")
 
 
 @router.get("/api/v1/school-calendar")

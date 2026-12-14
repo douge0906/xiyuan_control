@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import sqlite3
 import threading
+from contextlib import closing
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 SCHEMA = """
@@ -83,6 +85,15 @@ CREATE TABLE IF NOT EXISTS device_days (
     day       TEXT NOT NULL,
     PRIMARY KEY (device_id, day)
 );
+
+-- 24 小时活跃曲线：设备每次通过设备身份访问就记一个「设备 × 小时」。
+-- hour 是东八区的 YYYY-MM-DDTHH，与 device_days.day 同口径。
+CREATE TABLE IF NOT EXISTS device_hours (
+    device_id INTEGER NOT NULL,
+    hour      TEXT NOT NULL,
+    PRIMARY KEY (device_id, hour)
+);
+CREATE INDEX IF NOT EXISTS idx_device_hours_hour ON device_hours(hour);
 
 CREATE TABLE IF NOT EXISTS risk_events (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -386,8 +397,30 @@ def connect(db_path: Path) -> sqlite3.Connection:
 
 
 def init(db_path: Path) -> None:
-    with connect(db_path) as conn:
+    # closing() 补上 sqlite3 连接自身不随 with 关闭的缺口：Windows 上不关会
+    # 一直占着库文件（测试里临时目录删不掉就是这么来的）。
+    with closing(connect(db_path)) as conn, conn:
         conn.executescript(SCHEMA)
+        # 24 小时曲线老库没有小时数据：用会话创建/最后活跃与设备最后活跃时间
+        # 近似回填最近 48 小时。INSERT OR IGNORE 保证重复启动不会放大计数。
+        now = datetime.now(timezone(timedelta(hours=8)))
+        cutoff = (now - timedelta(hours=48)).strftime("%Y-%m-%dT%H")
+        for table, id_col, ts_col in (
+            ("sessions", "device_id", "created_at"),
+            ("sessions", "device_id", "last_seen"),
+            ("devices", "id", "last_seen"),
+        ):
+            conn.execute(
+                f"""INSERT OR IGNORE INTO device_hours (device_id, hour)
+                    SELECT {id_col}, substr({ts_col}, 1, 13) FROM {table}
+                    WHERE {ts_col} >= ?""",
+                (cutoff,),
+            )
+        # 小时粒度只服务今日活跃曲线，保留 30 天足够排查。
+        conn.execute(
+            "DELETE FROM device_hours WHERE hour < ?",
+            ((now - timedelta(days=30)).strftime("%Y-%m-%dT%H"),),
+        )
         # 账号键：2026-11-20 起不再把可枚举的学号哈希当账号主键。
         _ensure_column(conn, "users", "account_key",
                        "TEXT NOT NULL DEFAULT ''")
