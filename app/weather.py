@@ -1,7 +1,7 @@
 """天气：Open-Meteo 代理 + 短缓存。
 
 客户端统一从这里取天气：
-- 坐标固定为无锡（校园所在地，不需要定位权限）；
+- 坐标固定为无锡学院（校园所在地，不需要定位权限）；
 - 10 分钟内存缓存，避免每台设备都打一次上游；
 - 上游失败时回退到过期缓存，并标 ``stale: true``；
 - 返回结构与 Open-Meteo 原始 JSON 一致，客户端一套解析两处复用。
@@ -16,8 +16,8 @@ from typing import Any
 
 import httpx
 
-LAT = 31.49
-LON = 120.31
+LAT = 31.58517
+LON = 120.4656
 TZ_NAME = "Asia/Shanghai"
 TZ = timezone(timedelta(hours=8))
 UPSTREAM = "https://api.open-meteo.com/v1/forecast"
@@ -49,8 +49,10 @@ def _params() -> dict[str, str]:
             "weather_code,temperature_2m_max,temperature_2m_min,"
             "precipitation_probability_max"
         ),
-        "hourly": "temperature_2m,weather_code,precipitation_probability",
+        "hourly": "temperature_2m,weather_code,precipitation_probability,is_day",
         "forecast_hours": "36",
+        "minutely_15": "precipitation",
+        "forecast_minutely_15": "10",
         "timezone": TZ_NAME,
         "forecast_days": "7",
     }

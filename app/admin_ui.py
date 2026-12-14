@@ -433,6 +433,7 @@ ADMIN_HTML = r"""<!doctype html>
           </select>
         </div>
         <p class="panel-note" id="hourCoverage" hidden></p>
+        <p class="panel-note" id="weatherStatus"></p>
         <svg id="hourlyLine" class="line-chart" viewBox="0 0 300 120" preserveAspectRatio="none"
              role="img" aria-label="每天 0 至 23 点的活跃用户"></svg>
         <details style="margin-top:12px">
@@ -776,6 +777,12 @@ async function boot(){
     $('app').classList.remove('hide');
     $('stamp').textContent = '更新于 ' + ov.generatedAt.slice(11, 19);
     renderCards(ov);
+    api('/admin/metrics/weather').then(w => {
+      $('weatherStatus').textContent = w.source ?
+        '无锡学院 · ' + w.source + ' · ' + w.checked.slice(11,16) +
+        (w.stale ? ' 采集延迟' : ' 检查') + ' · 和风本月请求 ' + w.used + (w.limit ? ' / ' + w.limit : '') +
+        (w.configured ? '' : '（未启用）') + (w.errors.length ? ' · ' + w.errors.join(', ') : '') : '';
+    }).catch(()=>{});
     if(location.hash){
       const target = location.hash.slice(1);
       if(target === 'ratings'){

@@ -1,0 +1,10 @@
+[Unit]
+Description=Check due campus weather feeds each minute
+
+[Timer]
+OnCalendar=*-*-* *:*:05
+AccuracySec=2s
+Persistent=yes
+
+[Install]
+WantedBy=timers.target

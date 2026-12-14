@@ -68,6 +68,13 @@ def metrics_series(
         return {"days": days, "items": stats.series(conn, days)}
 
 
+@router.get("/admin/metrics/weather")
+def weather_status(request: Request, authorization: str | None = Header(default=None)):
+    from .campus_weather import snapshot
+    require_admin(request, authorization)
+    return snapshot(config(request), True) or {}
+
+
 @router.get("/admin/metrics/hourly")
 def metrics_hourly(
     request: Request,

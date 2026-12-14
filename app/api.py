@@ -625,6 +625,15 @@ def contributors(
     }
 
 
+@router.get("/api/v2/weather/campus")
+def campus_forecast(request: Request):
+    from .campus_weather import snapshot
+    data = snapshot(config(request))
+    if not data:
+        fail(503, "weather_unavailable", "校区天气暂时不可用")
+    return data
+
+
 @router.get("/api/v1/weather")
 def get_weather(
     request: Request,

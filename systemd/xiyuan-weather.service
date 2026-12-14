@@ -1,0 +1,15 @@
+[Unit]
+Description=Wuxi University weather collector
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=ubuntu
+WorkingDirectory=/opt/xiyuan-control
+ExecStart=/opt/xiyuan-control/venv/bin/python -m app.campus_weather
+TimeoutStartSec=55
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=/opt/xiyuan-control/data
