@@ -23,6 +23,8 @@ GPLv3 · FastAPI · SQLite
 | POST | `/api/v1/auth/revoke` | Device | 撤销本设备全部会话 |
 | GET | `/api/v1/config/versions` | 可选 | 两段式探测：只回版本号 |
 | GET | `/api/v1/messages` | 可选 | 公告 |
+| GET | `/api/v1/weather` | 可选 | 兼容入口，与 v2 共用天气快照 |
+| GET | `/api/v2/weather/campus` | 公开 | 无锡学院天气 |
 | GET | `/api/v1/school-calendar` | 可选 | 校历 |
 | GET | `/api/v1/exam-papers/folders` | 可选 | 试卷目录 |
 | POST | `/api/v1/resource-uploads` | Device | 上传教材 PDF / 试卷 + 答案，进入待审队列 |
@@ -170,6 +172,19 @@ COS 桶与对象均保持私有读，下载只通过后端签发的短时预签�
 
 自定义域名请在 COS/DNSPod 用**子域**（如 `res.wxxydouge.icu`）添加 CNAME，
 不要占用根域 `wxxydouge.icu`（已有 A 记录）。
+
+## 天气
+
+- 新旧接口与公告共用无锡学院快照。和风天气优先，实况不可用时先找同一时段的和风预报与可复用的快照，最后才使用 Open-Meteo。缺少空气质量或分钟降水时单独隐藏该段。
+- 在服务器 data/.env 配置 QWEATHER_HOST 和 QWEATHER_KEY，不在仓库或 App 中保存。安装 systemd/xiyuan-weather.service 和 .timer 后启用定时器。每分钟检查到期任务，默认每月请求保护上限 40000，可通过 QWEATHER_CAP 调整。控制台通过 /admin/metrics/weather 展示当前来源、有效时间和本地用量。
+- 下面的天气公告命令为可选工具。部署不会自动发布公告。
+- 每日天气公告：`python tools/weather_brief.py` 把当天天气写进 `content/messages.json`（id `weather-YYYYMMDD`，同一天重复运行只更新），在 App 的「应用公告」栏目展示；控制台的公告编辑器可直接改或删。
+
+cron 示例（每天 06:30，路径按部署目录调整）：
+
+```cron
+30 6 * * * cd /opt/xiyuan-control && ./venv/bin/python tools/weather_brief.py >> data/weather.log 2>&1
+```
 
 ## 部署
 

@@ -50,6 +50,31 @@ class CampusTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             cw.normalize(self.parts,self.now)
 
+    def test_hourly_backup_uses_only_matching_hour(self):
+        c = self.parts.pop("current")
+        h = self.parts["hourly"]["hours"][0]
+        h.update(feelsLike=c["feelsLike"], wind=c["wind"], humidity=c["humidity"])
+        model = cw.primary(self.parts, self.now)
+        self.assertEqual(model["sourceMode"], "hourly")
+        self.assertEqual(model["source"], "和风天气")
+        self.parts["hourly"]["hours"].pop(0)
+        with self.assertRaises(KeyError):
+            cw.primary(self.parts, self.now)
+
+    def test_reuse_requires_recent_sample(self):
+        model = cw.normalize(self.parts, self.now)
+        self.assertTrue(cw.reusable(model, self.now, 2))
+        self.assertFalse(cw.reusable(model, self.now, 15))
+        self.assertFalse(cw.reusable(model, self.now + timedelta(hours=1), 2))
+        self.assertEqual(model["hourly"]["is_day"][0], model["current"]["is_day"])
+
+    def test_precipitation_uses_remaining_night(self):
+        day = dict(daytime={"precipitation":{"probability":0.9}},
+                   nighttime={"precipitation":{"probability":0.2}})
+        self.assertEqual(cw.day_probability(day),90)
+        self.assertEqual(cw.day_probability(day, True),20)
+        self.assertIsNone(cw.day_probability({}))
+
     def test_prevent_duplicates(self):
         def response(url, **kwargs):
             k = next(k for k,v in cw.PATHS.items() if url.endswith(v))

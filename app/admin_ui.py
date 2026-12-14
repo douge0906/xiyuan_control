@@ -779,7 +779,11 @@ async function boot(){
     renderCards(ov);
     api('/admin/metrics/weather').then(w => {
       $('weatherStatus').textContent = w.source ?
-        '无锡学院 · ' + w.source + ' · ' + w.checked.slice(11,16) +
+        '无锡学院 · ' + w.source +
+        (w.mode === 'fallback' ? '（备用）' : w.mode === 'hourly' ? '（逐时估算）' : '') +
+        (w.validTime ? ' · 数据 ' + w.validTime.slice(11,16) : '') +
+        (w.rainStep ? ' · ' + w.rainStep + ' 分钟降水' : '') +
+        (w.hasAir ? ' · 含空气质量' : '') + ' · ' + w.checked.slice(11,16) +
         (w.stale ? ' 采集延迟' : ' 检查') + ' · 和风本月请求 ' + w.used + (w.limit ? ' / ' + w.limit : '') +
         (w.configured ? '' : '（未启用）') + (w.errors.length ? ' · ' + w.errors.join(', ') : '') : '';
     }).catch(()=>{});

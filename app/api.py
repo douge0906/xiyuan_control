@@ -29,7 +29,7 @@ from fastapi import (APIRouter, File, Form, Header,
                      HTTPException, Query, Request, UploadFile)
 from fastapi.responses import FileResponse, RedirectResponse
 
-from . import content, edge_api, notify, resource_jobs, security, weather
+from . import content, edge_api, notify, resource_jobs, security
 from .config import Config
 from .db import DB
 from .object_storage import CosError, storage_for
@@ -639,15 +639,9 @@ def get_weather(
     request: Request,
     authorization: str | None = Header(default=None),
 ) -> dict[str, Any]:
-    """天气代理（Open-Meteo + 10 分钟缓存）。
-
-    客户端拿不到时自行回退直连；这里失败只在没有缓存时返回 502。
-    """
+    """旧版客户端与新版共用校区快照，只有采集器会请求上游。"""
     optional_device(request, authorization)
-    try:
-        return weather.fetch()
-    except weather.WeatherError:
-        fail(502, "weather_unavailable", "天气服务暂时不可用，请稍后重试")
+    return campus_forecast(request)
 
 
 @router.get("/api/v1/school-calendar")

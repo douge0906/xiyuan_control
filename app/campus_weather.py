@@ -66,10 +66,17 @@ def code(row):
     return -1
 
 
+def day_probability(day, night=False):
+    periods = ("nighttime",) if night else ("daytime", "nighttime")
+    values = [(day.get(k) or {}).get("precipitation", {}).get("probability") for k in periods]
+    valid = [round(number(v, 0, 1) * 100) for v in values if v is not None]
+    return max(valid, default=None)
+
+
 def normalize(parts, now):
     c, hours, days = parts["current"], parts["hourly"]["hours"], parts["daily"]["days"]
     at = local(c["validTime"])
-    if not -300 <= (now - at).total_seconds() <= 1800:
+    if at.date() != now.date() or not -300 <= (now - at).total_seconds() < 3600:
         raise ValueError("old current")
     speed = c["wind"]["speed"]
     wind = number(speed["value"], 0, 500) * {"m/s": 3.6, "km/h": 1}[speed["unit"]]
@@ -79,9 +86,17 @@ def normalize(parts, now):
         raise ValueError("forecast range")
     if local(hours[-1]["forecastTime"]) < now + timedelta(hours=12):
         raise ValueError("short forecast")
-    astro = days[dt.index(now.date().isoformat())]["astro"]
+    today = now.date().isoformat()
+    astro = days[dt.index(today)]["astro"]
+    night = now >= local(astro["sunset"])
+    sun = {d: row.get("astro") for d, row in zip(dt, days)}
+    def daylight(h):
+        t = local(h["forecastTime"])
+        a = sun.get(t.date().isoformat())
+        return int(local(a["sunrise"]) <= t < local(a["sunset"])) if a else None
     result = {
         "source": "和风天气",
+        "sourceMode": parts.get("mode", "current"),
         "current": {
             "time": stamp(c["validTime"]), "weather_code": code(c),
             "temperature_2m": degrees(c["temperature"]),
@@ -92,6 +107,7 @@ def normalize(parts, now):
         },
         "hourly": {
             "time": ht, "weather_code": [code(h) for h in hours],
+            "is_day": [daylight(h) for h in hours],
             "temperature_2m": [degrees(h["temperature"]) for h in hours],
             "precipitation_probability": [
                 None if p is None else round(number(p, 0, 1) * 100)
@@ -99,7 +115,12 @@ def normalize(parts, now):
             ],
         },
         "daily": {
-            "time": dt, "weather_code": [code(d["daytime"]) for d in days],
+            "time": dt,
+            "weather_code": [code((d.get("nighttime") if night and date == today else None)
+                                  or d["daytime"]) for date, d in zip(dt, days)],
+            "precipitation_probability_max": [
+                day_probability(d, night and date == today) for date, d in zip(dt, days)
+            ],
             "temperature_2m_max": [degrees(d["temperatureMax"]) for d in days],
             "temperature_2m_min": [degrees(d["temperatureMin"]) for d in days],
         },
@@ -158,13 +179,36 @@ def extras(parts, now):
     return result
 
 
+def primary(parts, now):
+    """Try the current observation, then the matching hour of the same provider."""
+    try:
+        return normalize(parts, now)
+    except (KeyError, TypeError, ValueError, IndexError):
+        hourly = parts["hourly"]
+        for row in hourly["hours"]:
+            at = local(row["forecastTime"])
+            if at <= now < at + timedelta(hours=1):
+                estimate = dict(row, validTime=row["forecastTime"], metadata=hourly["metadata"])
+                return normalize(dict(parts, current=estimate, mode="hourly"), now)
+        raise
+
+
+def reusable(old, now, age):
+    if not old or age < 0 or old["daily"]["time"][0] != str(now.date()):
+        return False
+    if old["source"] == "Open-Meteo":
+        return age < 10
+    at = datetime.fromisoformat(old["current"]["time"]).replace(tzinfo=weather.TZ)
+    return age < 15 and at.date() == now.date() and 0 <= (now - at).total_seconds() < 3600
+
+
 def fallback():
     raw = weather.fetch()
     if raw.get("stale"):
         raise weather.WeatherError("expired fallback")
     minutes = raw.get("minutely_15") or {}
     raw = {k: raw[k] for k in ("current", "hourly", "daily")}
-    return {**raw, "source": "Open-Meteo", "credits": [], "step": 15,
+    return {**raw, "source": "Open-Meteo", "sourceMode": "fallback", "credits": [], "step": 15,
             "rainTime": raw["current"]["time"],
             "rain": [{"time": t, "mm": v} for t, v in zip(
                 minutes.get("time", []), minutes.get("precipitation", [])) if v is not None]}
@@ -221,6 +265,16 @@ def collect(cfg, now):
                         item = r.json()
                         if not isinstance(item, dict) or item.get("code", "200") != "200":
                             raise ValueError()
+                        if k == "hourly" and value and 0 <= minute - t < 180:
+                            # The next response normally starts at the following hour.
+                            first = local(item["hours"][0]["forecastTime"])
+                            keep = [row for row in value["hours"]
+                                    if local(row["forecastTime"]) == now.replace(minute=0, second=0, microsecond=0)
+                                    and local(row["forecastTime"]) < first]
+                            if keep:
+                                item["hours"] = keep + item["hours"]
+                                item["metadata"]["attributions"] = list(dict.fromkeys(
+                                    value["metadata"]["attributions"] + item["metadata"]["attributions"]))
                         save(k, minute, item)
                         value, t = item, minute
                     except Exception as exc:
@@ -229,14 +283,13 @@ def collect(cfg, now):
                 if value and 0 <= minute - t < (step if k == "alerts" else step * 3):
                     parts[k] = value
         try:
-            data = normalize(parts, now)
+            data = primary(parts, now)
             if old and old.get("source") == data["source"] and data["current"]["time"] < old["current"]["time"]:
                 raise ValueError("time regression")
         except (KeyError, TypeError, ValueError, IndexError):
             if enabled:
                 errors.append("incomplete")
-            if (old and old.get("source") == "Open-Meteo" and 0 <= minute-last < 10
-                    and old["daily"]["time"][0] == str(now.date())):
+            if reusable(old, now, minute - last):
                 data = old
             else:
                 data = fallback()
@@ -251,7 +304,10 @@ def collect(cfg, now):
         save("status", minute, dict(configured=enabled, used=used(), month=month,
                                     limit=cap if enabled else 0,
                                     feeds={k: read(k)[0] * 60 for k in parts},
-                                    source=data["source"], errors=errors, checked=now.isoformat()))
+                                    source=data["source"], mode=data.get("sourceMode"),
+                                    validTime=data.get("current", {}).get("time"),
+                                    rainStep=data.get("step") if data.get("rain") else None,
+                                    hasAir="air" in data, errors=errors, checked=now.isoformat()))
         if data is not old:
             data.update(updatedAt=now.isoformat(), stale=False)
         save("result", base_time, data)
