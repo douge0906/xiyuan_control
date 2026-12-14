@@ -391,6 +391,13 @@ ADMIN_HTML = r"""<!doctype html>
 
     <!-- 概览 -->
     <section id="tab-overview">
+      <div class="panel hd-tools" id="inbox" aria-label="待处理事项">
+        <h3>待处理</h3>
+        <button class="btn sm" onclick="openInbox('feedback')">新建议 <b id="pending-feedback"></b></button>
+        <button class="btn sm" onclick="openInbox('resources')">资源审核 <b id="pending-resources"></b></button>
+        <button class="btn sm" onclick="openInbox('reports')">资源反馈 <b id="pending-reports"></b></button>
+        <button class="btn sm" onclick="openInbox('timetables')">课表审核 <b id="pending-timetables"></b></button>
+      </div>
       <div class="cards" id="cards"></div>
       <div class="panel">
         <div class="hd"><h3>近 30 天</h3></div>
@@ -409,12 +416,30 @@ ADMIN_HTML = r"""<!doctype html>
         </div>
       </div>
       <div class="panel">
-        <div class="hd"><h3>今日活跃用户（累计）</h3><span id="hourlyMeta" class="muted">—</span></div>
-        <svg id="hourlyLine" class="line-chart" viewBox="0 0 300 120" preserveAspectRatio="none"
-             role="img" aria-label="今天从 0 点起的活跃用户累计折线图"></svg>
-        <div class="legend">
-          <span><i class="dot" style="background:var(--accent)"></i>累计活跃用户（去重）</span>
+        <div class="hd">
+          <h3>每日活跃用户 · 北京时间</h3>
+          <div class="hd-tools">
+            <button class="btn sm" id="hourPrev" disabled>前一天</button>
+            <input class="input ctl-sm" id="hourDay" type="date" aria-label="活跃日期" disabled>
+            <button class="btn sm" id="hourNext" disabled>后一天</button>
+            <button class="btn sm" id="hourToday">今天</button>
+          </div>
         </div>
+        <div class="hd">
+          <span id="hourlyMeta" class="muted" aria-live="polite">加载中…</span>
+          <select class="input ctl-sm" id="hourMode" aria-label="统计方式">
+            <option value="active">每小时去重</option>
+            <option value="cumulative">当日累计去重</option>
+          </select>
+        </div>
+        <p class="panel-note" id="hourCoverage" hidden></p>
+        <svg id="hourlyLine" class="line-chart" viewBox="0 0 300 120" preserveAspectRatio="none"
+             role="img" aria-label="每天 0 至 23 点的活跃用户"></svg>
+        <details style="margin-top:12px">
+          <summary class="muted" style="cursor:pointer">查看逐小时明细</summary>
+          <table><thead><tr><th>时段</th><th>本小时活跃</th><th>当日累计</th></tr></thead>
+            <tbody id="hourRows"></tbody></table>
+        </details>
       </div>
       <div class="cols">
         <div class="panel"><div class="hd"><h3>版本分布</h3></div><div id="versions"></div></div>
@@ -729,6 +754,7 @@ function login(){
 }
 function logout(){
   KEY=''; sessionStorage.removeItem('adminKey');
+  hourSeq++; hourPage = null; selectedDay = ''; clearTimeout(hourTimer);
   $('app').classList.add('hide'); $('loginView').classList.remove('hide');
 }
 $('key').addEventListener('keydown', e => { if(e.key === 'Enter') login(); });
@@ -750,16 +776,26 @@ async function boot(){
     $('app').classList.remove('hide');
     $('stamp').textContent = '更新于 ' + ov.generatedAt.slice(11, 19);
     renderCards(ov);
+    if(location.hash){
+      const target = location.hash.slice(1);
+      if(target === 'ratings'){
+        history.replaceState(null, '', location.pathname + location.search);
+        $('ratingTable').closest('.panel').scrollIntoView({block:'start'});
+      } else if(['feedback','resources','reports','timetables'].includes(target)){
+        history.replaceState(null, '', location.pathname + location.search);
+        openInbox(target);
+      }
+    }
     renderBars('versions', ov.versions);
     renderBars('platforms', ov.platforms);
-    const [s, h] = await Promise.all([
-      api('/admin/metrics/series?days=30'),
-      // 小时曲线是锦上添花：接口坏了也要让其它面板正常显示，不能把整个控制台判成“密钥不对”。
-      api('/admin/metrics/hourly').catch(() => ({items: []})),
-    ]);
-    renderChart(s.items);
-    renderDauLine(s.items);
-    renderHourlyLine(h.items);
+    loadHours(selectedDay);
+    try {
+      const series = await api('/admin/metrics/series?days=30');
+      renderChart(series.items);
+      renderDauLine(series.items);
+    } catch (_) {
+      toast('趋势暂时不可用，请稍后刷新', true);
+    }
     try {
       const r = await api('/admin/metrics/ratings');
       renderRatings(r);
@@ -775,7 +811,22 @@ async function boot(){
   }
 }
 
+function openInbox(key){
+  const filters = {feedback:'fbFilter', resources:'resFilter',
+                   reports:'resReportFilter', timetables:'ttFilter'};
+  if(!Object.prototype.hasOwnProperty.call(filters, key)) return;
+  const filter = $(filters[key]);
+  filter.value = key === 'feedback' ? 'new' : 'pending';
+  switchTab(key === 'reports' ? 'resources' : key);
+  filter.closest('.panel').scrollIntoView({block:'start'});
+}
 function renderCards(o){
+  for(const key of ['feedback','resources','reports','timetables']){
+    const count = o.pending?.[key] ?? 0;
+    const badge = $('pending-' + key);
+    badge.textContent = fmt(count);
+    badge.parentElement.classList.toggle('primary', count > 0);
+  }
   const items = [
     ['用户总数', fmt(o.users.total), '停用 ' + o.users.banned, false],
     ['设备总数', fmt(o.devices.total), '今日新增 ' + o.devices.newToday, true],
@@ -813,7 +864,7 @@ function renderChart(items){
 /// 纯 SVG 折线图，不引外部图表库；日活与小时活跃共用。
 /// 用 createElementNS 逐节点构建，不依赖 svg.innerHTML（部分旧浏览器不支持）。
 /// xLabels 与 vals 等长，元素为 null 表示该点不标时间。
-function drawLine(svgId, vals, titles, xLabels){
+function drawLine(svgId, vals, titles, xLabels, offset=0){
   const svg = $(svgId);
   if(!svg) return;
   const NS = 'http://www.w3.org/2000/svg';
@@ -824,7 +875,7 @@ function drawLine(svgId, vals, titles, xLabels){
   };
   while(svg.firstChild) svg.removeChild(svg.firstChild);
   const maxVal = vals.length ? Math.max(...vals) : 0;
-  if(!vals.length || maxVal === 0){
+  if(!vals.length || (maxVal === 0 && svgId !== 'hourlyLine')){
     const t = mk('text', {x: 150, y: 60, 'text-anchor': 'middle',
                          fill: '#9CA3AF', 'font-size': 12});
     t.textContent = '暂无数据';
@@ -835,15 +886,16 @@ function drawLine(svgId, vals, titles, xLabels){
   const bottom = xLabels ? 20 : pad;
   const y0 = H - bottom;
   const max = Math.max(1, maxVal);
-  const n = vals.length;
+  const n = xLabels?.length || vals.length;
   const px = i => n === 1 ? W / 2 : pad + i * (W - 2 * pad) / (n - 1);
   const py = v => y0 - (v / max) * (y0 - pad);
-  const pts = vals.map((v, i) => `${px(i).toFixed(1)},${py(v).toFixed(1)}`);
-  const area = `M${pad},${y0} L` + pts.join(' L') + ` L${W - pad},${y0} Z`;
+  const pointX = i => px(i + offset);
+  const pts = vals.map((v, i) => `${pointX(i).toFixed(1)},${py(v).toFixed(1)}`);
+  const area = `M${pointX(0)},${y0} L` + pts.join(' L') + ` L${pointX(vals.length - 1)},${y0} Z`;
   svg.appendChild(mk('path', {class: 'area', d: area}));
   svg.appendChild(mk('polyline', {class: 'line', points: pts.join(' ')}));
   vals.forEach((v, i) => {
-    const dot = mk('circle', {class: 'pt', cx: px(i).toFixed(1),
+    const dot = mk('circle', {class: 'pt', cx: pointX(i).toFixed(1),
                               cy: py(v).toFixed(1), r: 2.5});
     const title = mk('title', {});
     title.textContent = titles[i];
@@ -874,22 +926,76 @@ function renderDauLine(items){
       ? i.day.slice(5) : null));
 }
 
-/// 今日活跃用户：从 0 点起累计去重，过零点自然重置。
-function renderHourlyLine(items){
-  const list = items || [];
-  const n = list.length;
-  const step = Math.max(1, Math.ceil(n / 6));
-  drawLine('hourlyLine',
-    list.map(i => Number(i.cumulative) || 0),
-    list.map(i => `${i.label} · 累计 ${i.cumulative}（本小时 ${i.active}）`),
-    list.map((i, idx) => idx % step === 0 ? i.label : null));
-  const meta = $('hourlyMeta');
-  if(!meta) return;
-  if(!list.length){ meta.textContent = '暂无数据'; return; }
-  const cur = list.find(i => i.current) || list[list.length - 1];
-  meta.textContent = cur.cumulative
-    ? `今日累计 ${cur.cumulative} · 本小时 ${cur.active}（进行中）`
-    : '今日暂无活跃';
+// 空日期表示跟随今天，历史页只在用户翻页时改变。丢弃快速切换时迟到的响应。
+let selectedDay = '', hourPage = null, hourSeq = 0, hourTimer;
+function shiftDay(delta){
+  if(!hourPage) return;
+  const day = new Date(hourPage.day + 'T00:00:00Z');
+  day.setUTCDate(day.getUTCDate() + delta);
+  loadHours(day.toISOString().slice(0,10));
+}
+$('hourPrev').onclick = () => shiftDay(-1);
+$('hourNext').onclick = () => shiftDay(1);
+$('hourToday').onclick = () => loadHours('');
+$('hourDay').onchange = e => loadHours(e.target.value);
+$('hourMode').onchange = renderHourlyLine;
+
+async function loadHours(day){
+  const seq = ++hourSeq;
+  clearTimeout(hourTimer);
+  const picker = $('hourDay');
+  $('hourlyMeta').textContent = '加载中…';
+  try {
+    const data = await api('/admin/metrics/hourly' + (day ? '?day=' + encodeURIComponent(day) : ''));
+    if(seq !== hourSeq || !KEY) return;
+    const rolled = hourPage && data.today !== hourPage.today;
+    hourPage = data;
+    selectedDay = data.day === data.today ? '' : data.day;
+    picker.min = data.firstDay; picker.max = data.today; picker.value = data.day;
+    picker.disabled = false;
+    $('hourPrev').disabled = data.day <= data.firstDay;
+    $('hourNext').disabled = !selectedDay;
+    $('hourToday').textContent = selectedDay ? '回到今天' : '今天';
+    renderHourlyLine();
+    if(rolled && CURRENT === 'overview') boot();
+  } catch (_) {
+    if(seq !== hourSeq) return;
+    picker.value = hourPage?.day || '';
+    $('hourlyMeta').textContent = hourPage ? '刷新失败，保留上次数据' : '加载失败，请点今天重试';
+  } finally {
+    if(seq === hourSeq && KEY && !selectedDay)
+      hourTimer = setTimeout(refreshToday, 60000);
+  }
+}
+function refreshToday(){
+  if(KEY && !document.hidden && CURRENT === 'overview' && !selectedDay &&
+      !$('app').classList.contains('hide')) loadHours('');
+}
+document.addEventListener('visibilitychange', refreshToday);
+
+function renderHourlyLine(){
+  if(!hourPage) return;
+  const list = hourPage.items;
+  const first = hourPage.firstRecord;
+  const coverage = $('hourCoverage');
+  coverage.hidden = !first || !first.startsWith(hourPage.day) || first.endsWith('T00');
+  coverage.textContent = coverage.hidden ? '' :
+    '最早的小时记录始于 ' + first.slice(11,13) + ':00，之前的时段没有记录。';
+  const visible = list.filter(i => !i.future && (!first || i.hour >= first));
+  const field = $('hourMode').value;
+  const last = visible[visible.length - 1];
+  if(!last) return;
+  const peak = visible.reduce((a,b) => a.active >= b.active ? a : b);
+  $('hourlyMeta').textContent = '当日去重 ' + fmt(last.cumulative) + ' 人' +
+    (last.current ? ' · 本小时 ' + fmt(last.active) + ' 人' : '') +
+    (peak.active ? ' · 峰值 ' + peak.label + '（' + fmt(peak.active) + ' 人）' : ' · 暂无小时记录');
+  drawLine('hourlyLine', visible.map(i => i[field]),
+    visible.map(i => i.label + ' · 本小时 ' + i.active + ' · 累计 ' + i.cumulative),
+    list.map((i, idx) => idx % 4 === 0 || idx === 23 ? i.label : null),
+    list.indexOf(visible[0]));
+  $('hourRows').innerHTML = list.map(i => '<tr><td>' + esc(i.label) +
+    (i.current ? ' · 进行中' : '') + '</td><td>' + (i.future || (first && i.hour < first) ? '—' : fmt(i.active)) +
+    '</td><td>' + (i.future || (first && i.hour < first) ? '—' : fmt(i.cumulative)) + '</td></tr>').join('');
 }
 
 function renderRatings(data){

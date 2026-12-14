@@ -9,7 +9,7 @@ device_days 只记 device_id，设备归谁要靠 sessions 反查 —— 取该�
 from __future__ import annotations
 
 import sqlite3
-from datetime import timedelta
+from datetime import date, datetime, timedelta
 from typing import Any
 
 from . import security
@@ -82,6 +82,12 @@ def overview(conn: sqlite3.Connection, content_dir) -> dict[str, Any]:
         "events": {
             "today": one("SELECT COUNT(*) FROM events WHERE ts LIKE ?", f"{today}%"),
             "total": one("SELECT COUNT(*) FROM events"),
+        },
+        "pending": {
+            "feedback": one("SELECT COUNT(*) FROM feedback WHERE status='new'"),
+            "resources": one("SELECT COUNT(*) FROM resource_uploads WHERE status='pending'"),
+            "reports": one("SELECT COUNT(*) FROM resource_reports WHERE status='pending'"),
+            "timetables": one("SELECT COUNT(*) FROM timetable_uploads WHERE status='pending'"),
         },
         "risk": {
             "open": one("SELECT COUNT(*) FROM risk_events WHERE cleared_at IS NULL"),
@@ -193,7 +199,26 @@ def series(conn: sqlite3.Connection, days: int = 30) -> list[dict[str, Any]]:
     return out
 
 
-def hourly(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+def hourly_page(conn: sqlite3.Connection, day: str | None = None) -> dict[str, Any]:
+    """按服务器北京时间翻页，起止日期和当前小时共用同一时刻。"""
+    now = security.now()
+    today = now.date()
+    start = today - timedelta(days=29)
+    earliest = conn.execute("SELECT MIN(hour) FROM device_hours").fetchone()[0]
+    if earliest:
+        start = max(start, min(today, date.fromisoformat(earliest[:10])))
+    selected = date.fromisoformat(day) if day is not None else today
+    if (day is not None and day != selected.isoformat()) or not start <= selected <= today:
+        raise ValueError("invalid day")
+    return {
+        "day": selected.isoformat(), "today": today.isoformat(),
+        "firstDay": start.isoformat(), "hours": 24,
+        "firstRecord": earliest, "items": hourly(conn, selected, now),
+    }
+
+
+def hourly(conn: sqlite3.Connection, selected: date | None = None,
+           now: datetime | None = None) -> list[dict[str, Any]]:
     """当天 0–23 点的活跃用户曲线：每小时去重，并给出从 0 点起的累计值。
 
     口径与 DAU 相同：能对上用户按用户，否则按设备。
@@ -201,8 +226,10 @@ def hourly(conn: sqlite3.Connection) -> list[dict[str, Any]]:
     （同一用户跨小时只算一次），因此累计值单调不减，23 点即当天日活。
     过了零点自然从 0 重新累计。``current`` 标出此刻所在的小时。
     """
-    now = security.now()
-    day = now.strftime("%Y-%m-%d")
+    now = now or security.now()
+    selected = selected or now.date()
+    day = selected.isoformat()
+    current_day = selected == now.date()
     rows = conn.execute(
         """SELECT dh.hour AS hour,
                   CASE WHEN du.user_id IS NOT NULL
@@ -229,7 +256,8 @@ def hourly(conn: sqlite3.Connection) -> list[dict[str, Any]]:
             "label": f"{h:02d}:00",
             "active": len(here),
             "cumulative": len(seen),
-            "current": h == now.hour,
+            "current": current_day and h == now.hour,
+            "future": current_day and h > now.hour,
         })
     return out
 

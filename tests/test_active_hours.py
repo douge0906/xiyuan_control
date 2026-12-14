@@ -105,6 +105,35 @@ def test_touch_device_day_also_writes_hour() -> None:
         assert [r["hour"] for r in hours] == [security.now().strftime("%Y-%m-%dT%H")]
 
 
+def test_calendar_paging_and_midnight() -> None:
+    from unittest.mock import patch
+    from datetime import datetime
+    from contextlib import closing
+    with tempfile.TemporaryDirectory() as tmp, closing(db.connect(Path(tmp) / "test.db")) as conn:
+        conn.executescript(db.SCHEMA)
+        midnight = datetime(2027, 1, 1, tzinfo=security.TZ)
+        with patch.object(security, "now", return_value=midnight):
+            _seed(conn)
+            page = stats.hourly_page(conn)
+            assert page["day"] == "2027-01-01"
+            assert page["firstDay"] == "2026-12-31"
+            assert page["items"][0]["current"]
+            assert sum(i["future"] for i in page["items"]) == 23
+            old = stats.hourly_page(conn, "2026-12-31")["items"]
+            assert len(old) == 24 and old[-1]["active"] == 1
+            assert old[0]["cumulative"] == 0 and old[-1]["cumulative"] == 1
+            assert not any(i["current"] or i["future"] for i in old)
+            assert page["firstRecord"] == "2026-12-31T23"
+            conn.execute("INSERT INTO device_hours VALUES (1, '2026-12-01T01')")
+            assert stats.hourly_page(conn)["firstDay"] == "2026-12-03"
+            for day in ["2026-12-02", "2027-01-02", "2026-12-32", "20261231", ""]:
+                try:
+                    stats.hourly_page(conn, day)
+                except ValueError:
+                    continue
+                raise AssertionError(day)
+
+
 if __name__ == "__main__":
     wanted = set(sys.argv[1:])
     tests = [

@@ -401,25 +401,25 @@ def init(db_path: Path) -> None:
     # 一直占着库文件（测试里临时目录删不掉就是这么来的）。
     with closing(connect(db_path)) as conn, conn:
         conn.executescript(SCHEMA)
-        # 24 小时曲线老库没有小时数据：用会话创建/最后活跃与设备最后活跃时间
-        # 近似回填最近 48 小时。INSERT OR IGNORE 保证重复启动不会放大计数。
+        # 老库首次迁移时才补近似值，正常重启不能用会话时间改写历史页面。
         now = datetime.now(timezone(timedelta(hours=8)))
-        cutoff = (now - timedelta(hours=48)).strftime("%Y-%m-%dT%H")
-        for table, id_col, ts_col in (
-            ("sessions", "device_id", "created_at"),
-            ("sessions", "device_id", "last_seen"),
-            ("devices", "id", "last_seen"),
-        ):
-            conn.execute(
-                f"""INSERT OR IGNORE INTO device_hours (device_id, hour)
-                    SELECT {id_col}, substr({ts_col}, 1, 13) FROM {table}
-                    WHERE {ts_col} >= ?""",
-                (cutoff,),
-            )
-        # 小时粒度只服务今日活跃曲线，保留 30 天足够排查。
+        if not conn.execute("SELECT 1 FROM device_hours LIMIT 1").fetchone():
+            cutoff = (now - timedelta(hours=48)).strftime("%Y-%m-%dT%H")
+            for table, id_col, ts_col in (
+                ("sessions", "device_id", "created_at"),
+                ("sessions", "device_id", "last_seen"),
+                ("devices", "id", "last_seen"),
+            ):
+                conn.execute(
+                    f"""INSERT OR IGNORE INTO device_hours (device_id, hour)
+                        SELECT {id_col}, substr({ts_col}, 1, 13) FROM {table}
+                        WHERE {ts_col} >= ?""",
+                    (cutoff,),
+                )
+        # 保留完整的 30 个自然日，起点始终是零点。
         conn.execute(
             "DELETE FROM device_hours WHERE hour < ?",
-            ((now - timedelta(days=30)).strftime("%Y-%m-%dT%H"),),
+            ((now - timedelta(days=29)).strftime("%Y-%m-%dT00"),),
         )
         # 账号键：2026-11-20 起不再把可枚举的学号哈希当账号主键。
         _ensure_column(conn, "users", "account_key",
