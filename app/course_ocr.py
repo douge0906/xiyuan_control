@@ -346,10 +346,15 @@ _HEADER_LABELS = {
 
 _W_DAYS = re.compile(r"星期\s*([一二三四五六日天])")
 _W_DAYS_NUM = re.compile(r"星期\s*([1-7])")
+#: `星期一` 里的「一」被认成横线（— – - － _）时的兜底
+_W_DAYS_DASH = re.compile(r"^(?:星期|周)\s*[—–\-－_ー]")
 _WEEKS_TOKEN = re.compile(r"第?\s*(\d{1,2})(?:\s*[-–~—]\s*(\d{1,2}))?\s*周")
 _SLOTS_TOKEN = re.compile(r"(\d{1,2})\s*[-–~—]\s*(\d{1,2})")
 _DATE_SLOT = re.compile(r"20\d{6}\s*[（(]?\s*(\d{1,2})\s*[-–~—]\s*(\d{1,2})")
 _DATE_8 = re.compile(r"20\d{6}")
+# 同一张表里日期也可能写成 2026-09-16 / 2026/9/16（Excel 的日期单元格被
+# 截图时就是这种显示形态），2026-09-16 被当成课程名就是这个形态没认出来。
+_DATE_TEXT = re.compile(r"(?<!\d)(20\d{2})\s*[-/.年]\s*(\d{1,2})\s*[-/.月]\s*(\d{1,2})(?!\d)")
 _LAB_WORD = re.compile(r"实验室|教室|场地|地点|教学楼|楼")
 _CN_NAME = re.compile(r"^[一-龥]{2,4}")
 
@@ -450,6 +455,12 @@ def _cell_weekday(text: str) -> int:
     m = _W_DAYS_NUM.search(text)
     if m:
         return int(m.group(1))
+    # 「一」就是一横，OCR 极常把它认成破折号（`星期一` → `星期—`）。整格以
+    # 「星期/周 + 横线」打头时按周一处理：格子里除了星期不会再有别的东西，
+    # 横线只能是那个「一」。
+    m = _W_DAYS_DASH.match(text.strip())
+    if m:
+        return 1
     t = text.strip()
     if t.isdigit() and 1 <= int(t) <= 7:
         return int(t)
@@ -472,7 +483,7 @@ def _cell_slots(text: str) -> tuple[int, int] | None:
 
 
 def _date_weekday(text: str) -> int:
-    """从 20261011 这类 8 位日期反推星期（1=周一…7=周日）。"""
+    """从 20261011 / 2026-10-11 这类日期反推星期（1=周一…7=周日）。"""
     for m in re.finditer(r"(?<!\d)(20\d{6})", text):
         raw = m.group(1)
         try:
@@ -481,7 +492,35 @@ def _date_weekday(text: str) -> int:
             continue
         if 1 <= d.isoweekday() <= 7:
             return d.isoweekday()
+    for m in _DATE_TEXT.finditer(text):
+        try:
+            d = date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+        except ValueError:
+            continue
+        if 1 <= d.isoweekday() <= 7:
+            return d.isoweekday()
     return 0
+
+
+def _dates_in(text: str) -> list[str]:
+    """抽出文本里的所有日期，统一成 8 位数字交给 _academic_from_dates。
+
+    Excel 截图里同一格可能是 `2026-09-16`，也可能是 `20260916`；学年/学期
+    归属只认 8 位数字，所以这里两种形态都归一化。
+    """
+    out = [m.group(0) for m in _DATE_8.finditer(text)]
+    for m in _DATE_TEXT.finditer(text):
+        out.append(f"{m.group(1)}{int(m.group(2)):02d}{int(m.group(3)):02d}")
+    return out
+
+
+def _is_date_cell(text: str) -> bool:
+    """整格只是一个日期（没有其它汉字内容）。"""
+    t = text.strip()
+    if not t or _CJK_CHAR.search(t):
+        return False
+    digits = re.sub(r"[^0-9]", "", t)
+    return bool(_DATE_TEXT.fullmatch(t)) or bool(_DATE_8.fullmatch(digits) and len(digits) == 8 and len(t) <= 10)
 
 
 def _cell_weeks(text: str) -> list[int]:
@@ -602,6 +641,26 @@ def _title_class(lines: list[dict[str, Any]], rows: list[tuple[int, int]],
     return ""
 
 
+def _split_class_teacher(raw: str) -> tuple[str, str]:
+    """班级格末尾粘着的教师名切出来。
+
+    OCR 把 `26测试1、26测试2` 和右边「教师」列的 `教师甲` 认成一段文字时，
+    整段都会落进班级格。班级主体交给 _CLASS_GROUP 取前缀，剩下的人名返回给
+    调用方填教师，避免教师沿用上一行的人（张冠李戴比留空更难发现）。
+    """
+    flat = re.sub(r"\s+", "", raw)
+    m = _CLASS_GROUP.search(flat)
+    if not m:
+        return _clean_class(raw), ""
+    klass = _clean_class(m.group(0))
+    tail = re.sub(r"^[、,，;；.．/]+", "", flat[m.end():])
+    if tail and not _CN_NAME.match(tail):
+        return klass, ""
+    if len(tail) > 4:
+        return klass, ""
+    return klass, tail
+
+
 def _looks_class_cell(raw: str) -> bool:
     """单元格是否整格都是班级 token（支持合班用逗号/顿号分隔）。"""
     parts = [p.strip() for p in _CLASS_SPLIT.split(raw.strip()) if p.strip()]
@@ -693,6 +752,23 @@ def _canonical_course_names(records: list[dict[str, Any]]) -> None:
             rec["name"] = canon[code]
 
 
+def _header_strip_blocked(kind: str, head: str) -> bool:
+    """表头剥离前的护栏：整格已经是该字段的合法值时不要剥。
+
+    `星期一` 以「星期」打头、`9-10节` 里带「节」，都属于「表头名是值的
+    字面前缀」，剥掉前缀等于把数据改坏。
+    """
+    if not head:
+        return True
+    if kind == "weekday":
+        return _cell_weekday(head) > 0
+    if kind == "slots":
+        return _cell_slots(head) is not None and bool(_SLOT_CELL.search(head))
+    if kind == "weeks":
+        return bool(_WEEK_CELL.search(head))
+    return False
+
+
 def _table_courses(lines: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """把表格截图还原成课程字段；判断不出表格结构时返回空列表。"""
     if len(lines) < 6:
@@ -751,9 +827,40 @@ def _table_courses(lines: list[dict[str, Any]]) -> list[dict[str, Any]]:
         n_cols = len(centers)
         data_rows = list(range(header_r + 1, len(rows)))
 
+        # 列归属不能只看文字中心：合班格 `26测试1、26测试2` 比「班级」列宽出
+        # 一截，中心已经落进「教师」列，整段文字就被吸到教师里（教师变成
+        # `26测试1、26测试2教师甲`，班级反而空了）。规则改成：
+        # 1) 文字的左边落在哪个表头格里，就归哪一列（表格内容一律左对齐）；
+        # 2) 左边不在任何表头格里（缩进/居中单元格），再退回按中心距离取最近。
+        # 3) 跨列很宽、但左边恰好压在两列缝隙上时，比较左右两条边各覆盖的
+        #    宽度，取覆盖更多的那一列。
+        hbands = [(a, b) for a, b, _t, _k in header_cells]
+
+        def _left_col(ln: dict[str, Any]) -> int | None:
+            left = ln["left"]
+            for i, (a, b) in enumerate(hbands):
+                if a - 1 <= left <= b + 1:
+                    return i
+            return None
+
+        def _cover_col(ln: dict[str, Any]) -> int:
+            best, best_w = 0, -1.0
+            for i, (a, b) in enumerate(hbands):
+                w = min(ln["right"], b) - max(ln["left"], a)
+                if w > best_w:
+                    best, best_w = i, w
+            return best
+
         def cell_of(ln: dict[str, Any]) -> int:
-            return min(range(len(centers)), key=lambda i: abs(
-                (ln["left"] + ln["right"]) / 2 - centers[i][0]))
+            i = _left_col(ln)
+            if i is not None:
+                return i
+            cx = (ln["left"] + ln["right"]) / 2
+            wide = (ln["right"] - ln["left"]) > (line_h * 2.5)
+            if wide:
+                return _cover_col(ln)
+            return min(range(len(centers)),
+                       key=lambda k: abs(cx - centers[k][0]))
     else:
         # 没有表头（教务列表视图那种）：按左边界聚类定列，再按列内容猜字段
         tol = max(4.0, line_h * 0.45)
@@ -821,11 +928,16 @@ def _table_courses(lines: list[dict[str, Any]]) -> list[dict[str, Any]]:
         cell_text.append(row_texts)
 
     if header_r >= 0:
-        # 剥掉表头文字（有的截图把表头和第一条数据挤在同一格）
+        # 剥掉表头文字（有的截图把表头和第一条数据挤在同一格）。
+        # 星期/节次/周次这三列的表头名恰好是合法值的字面前缀（「星期一」以
+        # 「星期」打头、「9-10节」以「节」相关字打头），无脑剥会把「星期一」
+        # 截成「一」——所以整格本身已经是合法值时一律不剥。
         for c, (_a, _b, _t, kind) in enumerate(header_cells):
             head = re.sub(r"\s+", "", cell_text[header_r][c])
+            if _header_strip_blocked(kind, head):
+                continue
             for label, k in labels:
-                if k == kind and head.startswith(label):
+                if k == kind and head.startswith(label) and len(head) > len(label):
                     cell_text[header_r][c] = head[len(label):].strip()
                     break
     else:
@@ -853,7 +965,8 @@ def _table_courses(lines: list[dict[str, Any]]) -> list[dict[str, Any]]:
     for r in data_rows:
         rec = {"name": "", "teacher": "", "classroom": "", "klass": "",
                "weekday": 0, "startSlot": 0, "endSlot": 0, "weeks": "",
-               "weeksNum": [], "_code": "", "_dates": [], "_project": ""}
+               "weeksNum": [], "_code": "", "_dates": [], "_project": "",
+               "_wd_explicit": 0}
         for c, kind in enumerate(col_kind):
             if c in merged_vals:
                 if kind == "name" and not rec["name"]:
@@ -866,7 +979,9 @@ def _table_courses(lines: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 elif kind == "classroom" and not rec["classroom"]:
                     rec["classroom"] = re.sub(r"[(（]\s*\d{4,}\s*[)）]", "", merged_vals[c]).strip()
                 elif kind == "klass" and not rec["klass"]:
-                    rec["klass"] = _clean_class(merged_vals[c])
+                    rec["klass"], _tail = _split_class_teacher(merged_vals[c])
+                    if _tail and not rec["teacher"]:
+                        rec["teacher"] = _tail
                 elif kind == "project" and not rec["_project"]:
                     rec["_project"] = merged_vals[c]
                 continue
@@ -874,6 +989,14 @@ def _table_courses(lines: list[dict[str, Any]]) -> list[dict[str, Any]]:
             if not cell:
                 continue
             if kind == "name" and not rec["name"]:
+                # 「课程名称」列里出现纯日期（Excel 的日期单元格被截图成这样）
+                # 不能当课程名：一条日期记录对用户毫无用处，还会顶掉合并单元格
+                # 里真正的课程名。
+                if _is_date_cell(cell):
+                    rec["_dates"].extend(_dates_in(cell))
+                    if not rec["weekday"]:
+                        rec["weekday"] = _date_weekday(cell)
+                    continue
                 m = _CODE_COURSE_LOOSE.search(cell)
                 if m:
                     rec["_code"] = re.sub(r"[^0-9]", "", m.group(1))
@@ -883,11 +1006,15 @@ def _table_courses(lines: list[dict[str, Any]]) -> list[dict[str, Any]]:
             elif kind == "classroom" and not rec["classroom"]:
                 rec["classroom"] = re.sub(r"[(（]\s*\d{4,}\s*[)）]", "", cell).strip()
             elif kind == "klass" and not rec["klass"]:
-                rec["klass"] = _clean_class(cell)
+                rec["klass"], tail = _split_class_teacher(cell)
+                if tail and not rec["teacher"]:
+                    rec["teacher"] = tail
             elif kind == "project" and not rec["_project"]:
                 rec["_project"] = cell
-            elif kind == "weekday" and not rec["weekday"]:
-                rec["weekday"] = _cell_weekday(cell)
+            elif kind == "weekday" and not rec["_wd_explicit"]:
+                # 显式「星期X」列永远压过日期反推：同一行既写了星期六、又写了
+                # 2026-09-16（周三）时，用户看的是「星期六」那一列。
+                rec["_wd_explicit"] = _cell_weekday(cell)
             elif kind == "date":
                 if not rec["weekday"]:
                     rec["weekday"] = _date_weekday(cell)
@@ -901,11 +1028,47 @@ def _table_courses(lines: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 if not rec["weekday"]:
                     rec["weekday"] = _date_weekday(cell)
                 # Excel 截图常把日期和节次粘在同一格：20260914 9-10(...)
-                rec["_dates"].extend(_DATE_8.findall(cell))
+                rec["_dates"].extend(_dates_in(cell))
+                # 节次和周次挤在同一格（`9-10节2周`、`3-4节14周`）时，周次
+                # 就在这一格里；不在这里捞，周次列是空的话整条记录的周次就丢了。
+                if not rec["weeks"] and _WEEK_CELL.search(cell):
+                    nums = _cell_weeks(cell)
+                    rec["weeks"] = _fmt_weeks(nums, cell)
+                    rec["weeksNum"] = nums
             elif kind == "weeks" and not rec["weeks"]:
                 nums = _cell_weeks(cell)
                 rec["weeks"] = _fmt_weeks(nums, cell)
                 rec["weeksNum"] = nums
+        # 跨列补偿：OCR 会把相邻的窄列连成一个 token（实测把「星期一」+「9-10节」
+        # +「2周」三格并成一行 `星期—9-10节2周`，整行进「星期」列，节次和周次两
+        # 列就空了）。这里按内容模式把落在同行的字段捡回来，只填还空着的字段。
+        for c2 in range(len(cell_text[r])):
+            cell2 = cell_text[r][c2]
+            if not cell2:
+                continue
+            if not rec["startSlot"] and "节" in cell2:
+                s2 = _cell_slots(cell2)
+                if s2 and not (rec["startSlot"] == s2[0] and rec["endSlot"] == s2[1]):
+                    rec["startSlot"], rec["endSlot"] = s2
+            if not rec["weeks"] and _WEEK_CELL.search(cell2) \
+                    and not _is_date_cell(cell2):
+                nums2 = _cell_weeks(cell2)
+                if nums2:
+                    rec["weeks"] = _fmt_weeks(nums2, cell2)
+                    rec["weeksNum"] = nums2
+            if not rec["_wd_explicit"]:
+                rec["_wd_explicit"] = _cell_weekday(cell2)
+
+        # 周次列整列缺失、而节次格里带着「N周」时，在上面 slots 分支已经捞过；
+        # 这里再兜一次「weekday 列是空、但节次格里写了日期」的情况。
+        if not rec["weekday"]:
+            for c2, kind2 in enumerate(col_kind):
+                if kind2 == "slots":
+                    cell2 = cell_text[r][c2] if c2 < len(cell_text[r]) else ""
+                    if cell2:
+                        rec["weekday"] = _date_weekday(cell2)
+                        rec["_dates"].extend(_dates_in(cell2))
+                    break
         # 合并单元格：竖向跨行的课程名/教师/实验室/班级沿用上一行的值
         for k in ("name", "teacher", "classroom", "klass"):
             if rec[k]:
@@ -916,6 +1079,9 @@ def _table_courses(lines: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 rec[k] = carry[k]
                 if k == "name":
                     rec["_code"] = carry["code"]
+        # 显式「星期X」列优先于日期反推
+        if rec["_wd_explicit"]:
+            rec["weekday"] = rec["_wd_explicit"]
         # 实验课表常常只有「项目名称」没有「课程名称」：这时把这一节做什么
         # 当成课程名，总比整行丢掉强（用户可以在编辑里改）。
         if not rec["name"] and rec["_project"]:
