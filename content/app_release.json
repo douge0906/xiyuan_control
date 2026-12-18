@@ -1,5 +1,5 @@
 {
-  "latestVersion": "1.1.0",
-  "downloadUrl": "https://static.wxxydouge.icu/static/xiyuan-pocket-v1.1.0.apk",
-  "notes": "1.1.0 更新：空教室查询、图书馆云打印（校外可用）、班级课表一人上传全班复用、实验课导入体验优化，并修复了一批已知问题。"
+  "latestVersion": "1.2.0",
+  "downloadUrl": "https://static.wxxydouge.icu/static/xiyuan-pocket-v1.2.0.apk",
+  "notes": "1.2.0 更新：新增七套界面风格和首页布局自定义、三维校园地图与步行路线规划、校园天气提醒；支持一键教评、五子棋和斗地主；课表可单次调课停课加课，记事本新增草稿和回收站，待办支持子任务；修复课程学分显示、更新下载中断和登录恢复等问题。"
 }
