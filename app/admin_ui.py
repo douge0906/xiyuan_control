@@ -491,6 +491,7 @@ ADMIN_HTML = r"""<!doctype html>
           <button data-content="school_calendar">校历<small id="cv-school_calendar">—</small></button>
           <button data-content="exam_papers">试卷库<small id="cv-exam_papers">—</small></button>
           <button data-content="invite_info">邀请福利<small id="cv-invite_info">—</small></button>
+          <button data-content="sponsors">赞助者<small id="cv-sponsors">—</small></button>
           <button data-content="contributors">贡献者<small id="cv-contributors">—</small></button>
         </div>
         <div id="contentEditor"></div>
@@ -1186,7 +1187,7 @@ async function loadAudit(){
 const CONTENT_LABELS = {
   app_release: '版本发布', messages: '公告',
   school_calendar: '校历', exam_papers: '试卷库', invite_info: '邀请福利',
-  contributors: '贡献者',
+  contributors: '贡献者', sponsors: '赞助者',
 };
 let CONTENT_NAME = 'app_release';
 let MESSAGES = [];
@@ -1208,17 +1209,23 @@ async function loadContent(){
 
 async function openContent(name){
   CONTENT_NAME = name;
+  $('contentEditor').innerHTML = '';
   document.querySelectorAll('#contentTabs button').forEach(b =>
     b.classList.toggle('on', b.dataset.content === name));
   $('contentHistory').innerHTML = '';
   try{
     const d = await api('/admin/content/' + name);
+    if (CONTENT_NAME !== name) return;
     if (name === 'app_release') renderRelease(d.data || {});
     else if (name === 'messages') renderMessages(Array.isArray(d.data) ? d.data : []);
-    else if (name === 'contributors') renderContributors(Array.isArray(d.data) ? d.data : []);
+    else if (name === 'contributors' || name === 'sponsors'){
+      if (!Array.isArray(d.data)) throw new Error('名单格式有误');
+      renderContributors(d.data, name);
+    }
     else renderJson(name, d.data);
     await loadContentHistory(name);
   }catch(e){
+    if (CONTENT_NAME !== name) return;
     $('contentEditor').innerHTML = '<div class="empty">' + esc(e.message) + '</div>';
   }
 }
@@ -1226,6 +1233,7 @@ async function openContent(name){
 async function loadContentHistory(name){
   try{
     const d = await api('/admin/content/' + name + '/history');
+    if (CONTENT_NAME !== name) return;
     if (!d.items.length){ $('contentHistory').innerHTML = ''; return; }
     $('contentHistory').innerHTML = `
       <div class="history-wrap">
@@ -1238,7 +1246,7 @@ async function loadContentHistory(name){
         </div>`).join('')}
       </div>`;
   }catch(_){
-    $('contentHistory').innerHTML = '';
+    if (CONTENT_NAME === name) $('contentHistory').innerHTML = '';
   }
 }
 
@@ -1341,26 +1349,29 @@ async function saveMessages(){
   await saveContent('messages', collectMessages());
 }
 
-function renderContributors(items){
+function renderContributors(items, group){
+  const sponsor = group === 'sponsors';
+  const title = sponsor ? '赞助者' : '贡献者';
   CONTRIBUTORS = items.map(x => ({...x}));
   $('contentEditor').innerHTML = `
+    ${sponsor ? '<p class="muted">请先核对微信赞赏记录，只添加明确备注「上榜：昵称」的用户。以下内容全部公开，请勿填写金额、交易详情或联系方式。</p>' : ''}
     <div class="editor-actions top"><span class="muted">共 ${CONTRIBUTORS.length} 人，按顺序出现在 App 片尾</span>
-      <button class="btn" onclick="addContributor()">新增贡献者</button>
+      <button class="btn" onclick="addContributor('${group}')">新增${title}</button>
     </div>
-    <div id="contributorList">${CONTRIBUTORS.map(contributorRow).join('') || '<div class="empty">暂无贡献者</div>'}</div>
+    <div id="contributorList">${CONTRIBUTORS.map((c,i) => contributorRow(c,i,group,title)).join('') || '<div class="empty">暂无' + title + '</div>'}</div>
     <div class="editor-actions"><span id="contentMsg" class="msg"></span>
-      <button class="btn primary-sm" onclick="saveContributors()">保存名单</button></div>`;
+      <button class="btn primary-sm" onclick="saveContributors('${group}')">保存名单</button></div>`;
 }
 
-function contributorRow(c, i){
+function contributorRow(c, i, group, title){
   return `<div class="msg-item" data-index="${i}">
-    <div class="msg-head"><b>贡献者 ${i + 1}</b>
-      <button class="btn danger sm" onclick="removeContributor(${i})">删除</button></div>
+    <div class="msg-head"><b>${title} ${i + 1}</b>
+      <button class="btn danger sm" onclick="removeContributor(${i},'${group}')">删除</button></div>
     <div class="form-grid">
-      <div><label class="field-label">名字</label>
-        <input class="input" data-f="name" value="${esc(c.name || '')}" placeholder="豆泡"></div>
-      <div><label class="field-label">备注（可选）</label>
-        <input class="input" data-f="note" value="${esc(c.note || '')}" placeholder="例如 设计"></div>
+      <div><label class="field-label">${group === 'sponsors' ? '公开昵称' : '名字'}</label>
+        <input class="input" maxlength="40" data-f="name" value="${esc(c.name || '')}" placeholder="${group === 'sponsors' ? '用户指定的昵称' : '豆泡'}"></div>
+      <div><label class="field-label">${group === 'sponsors' ? '公开致谢（可选）' : '备注（可选）'}</label>
+        <input class="input" maxlength="80" data-f="note" value="${esc(c.note || '')}" placeholder="${group === 'sponsors' ? '可留空' : '例如 设计'}"></div>
     </div></div>`;
 }
 
@@ -1375,19 +1386,30 @@ function collectContributors(){
   });
 }
 
-function addContributor(){
+function addContributor(group){
   CONTRIBUTORS = collectContributors();
   CONTRIBUTORS.push({name: '', note: ''});
-  renderContributors(CONTRIBUTORS);
+  renderContributors(CONTRIBUTORS, group);
 }
 
-function removeContributor(index){
+function removeContributor(index, group){
   CONTRIBUTORS = collectContributors();
   CONTRIBUTORS.splice(index, 1);
-  renderContributors(CONTRIBUTORS);
+  renderContributors(CONTRIBUTORS, group);
 }
 
-async function saveContributors(){
+async function saveContributors(group){
+  if (CONTENT_NAME !== group) return;
+  if (group === 'sponsors'){
+    const list = collectContributors();
+    if (list.some(x => !x.name)){ toast('请补全公开昵称或删除空行', true); return; }
+    if (!list.length && !await confirmDialog({
+      title:'清空公开赞助者名单？', message:'保存后客户端将显示空名单。', okText:'清空', danger:true,
+    })) return;
+    if (CONTENT_NAME !== group) return;
+    await saveContent(group, list);
+    return;
+  }
   const items = collectContributors().filter(x => x.name);
   if (!items.length){ toast('至少保留一位贡献者', true); return; }
   await saveContent('contributors', items);

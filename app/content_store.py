@@ -28,6 +28,7 @@ NAMES: tuple[str, ...] = (
     "exam_papers",
     "invite_info",
     "contributors",
+    "sponsors",
 )
 MAX_BYTES = 512 * 1024
 HISTORY_KEEP = 20
@@ -45,6 +46,8 @@ def _path(content_dir: Path, name: str) -> Path:
 
 
 def read(content_dir: Path, name: str) -> Any:
+    if name == "sponsors" and not _path(content_dir, name).exists():
+        return []
     data = content.load(content_dir, name)
     if data is None:
         raise ContentError("内容尚未配置")
@@ -64,8 +67,26 @@ def validate(name: str, data: Any) -> None:
         _validate_invite_info(data)
     elif name == "contributors":
         _validate_contributors(data)
+    elif name == "sponsors":
+        _validate_sponsors(data)
     else:
         raise ContentError("不支持的内容类型")
+
+
+def _validate_sponsors(data: Any) -> None:
+    """只保存同意公开的昵称、致谢短句，允许撤下最后一位。"""
+    items = _require_list(data)
+    if len(items) > 1000:
+        raise ContentError("赞助者最多 1000 人")
+    for index, item in enumerate(items, 1):
+        if not isinstance(item, dict) or item.keys() - {"name", "note"}:
+            raise ContentError(f"第 {index} 项仅支持公开昵称和致谢")
+        name = item.get("name")
+        note = item.get("note", "")
+        if not isinstance(name, str) or not name.strip() or len(name) > 40:
+            raise ContentError(f"第 {index} 位赞助者昵称为空或过长")
+        if not isinstance(note, str) or len(note) > 80:
+            raise ContentError(f"第 {index} 位赞助者致谢应在 80 字内")
 
 
 def _validate_contributors(data: Any) -> None:

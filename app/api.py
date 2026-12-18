@@ -26,10 +26,10 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from fastapi import (APIRouter, File, Form, Header,
-                     HTTPException, Query, Request, UploadFile)
+                     HTTPException, Query, Request, Response, UploadFile)
 from fastapi.responses import FileResponse, RedirectResponse
 
-from . import content, edge_api, notify, resource_jobs, security
+from . import content, content_store, edge_api, notify, resource_jobs, security
 from .config import Config
 from .db import DB
 from .object_storage import CosError, storage_for
@@ -623,6 +623,19 @@ def contributors(
         "version": content.version(cfg.content_dir, "contributors"),
         "items": items if isinstance(items, list) and items else _CONTRIBUTORS_DEFAULT,
     }
+
+
+@router.get("/api/v1/sponsors")
+def sponsors(request: Request, response: Response) -> dict[str, Any]:
+    """缺省为空，不需要设备身份，也不下发收款信息。"""
+    response.headers["Cache-Control"] = "no-store"
+    directory = config(request).content_dir
+    try:
+        items = content_store.read(directory, "sponsors")
+        content_store.validate("sponsors", items)
+    except content_store.ContentError:
+        fail(503, "sponsors_unavailable", "赞助者名单暂不可用")
+    return {"version": content.version(directory, "sponsors"), "items": items}
 
 
 @router.get("/api/v2/weather/campus")
