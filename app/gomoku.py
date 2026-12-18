@@ -8,7 +8,7 @@ http/dio。1~1.5 秒轮询 + `version` 字段足够应付两人对弈，且断�
 1. 房间码是公开的短码，**密码只存 HMAC**（复用 token_secret），不落明文。
 2. 棋盘状态以服务端为准：客户端只发坐标，合法性、轮次、胜负都由这里判。
 3. 所有接口都要求设备令牌；同一设备在同一个房间只有一条玩家记录。
-4. 房间不长期保存：等待中的房间 2 小时、所有房间 3 小时后由下一次请求顺手清掉。
+4. 普通房间按闲置时长清理；官方房间码固定，断开超过 120 秒后释放座位。
 
 坐标约定：`x` 是列、`y` 是行，都从 0 开始；`seat` 1 = 黑（先手），2 = 白。
 """
@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import hmac
 import secrets
+from contextlib import contextmanager
 from datetime import timedelta
 from typing import Any
 
@@ -32,6 +33,9 @@ WIN_LEN = 5
 WAITING_TTL_HOURS = 2
 ROOM_TTL_HOURS = 3
 ONLINE_SECONDS = 45
+OFFICIAL_RECONNECT_SECONDS = 120
+OFFICIAL_CODE = "XIYUAN"
+OFFICIAL_NAME = "官方公开房间"
 
 # 去掉 0/O、1/I 这类容易念错的字符：房间码是给人读的。
 _CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
@@ -66,8 +70,11 @@ def _int(value: Any) -> int | None:
         return None
     if isinstance(value, int):
         return value
-    if isinstance(value, str) and value.strip().lstrip("-").isdigit():
-        return int(value.strip())
+    if isinstance(value, str):
+        try:
+            return int(value.strip())
+        except ValueError:
+            return None
     return None
 
 
@@ -80,10 +87,15 @@ def _cleanup(conn) -> None:
     waiting_cut = _iso(security.now() - timedelta(hours=WAITING_TTL_HOURS))
     room_cut = _iso(security.now() - timedelta(hours=ROOM_TTL_HOURS))
     conn.execute(
-        "DELETE FROM gomoku_rooms WHERE status = 'waiting' AND updated_at < ?",
-        (waiting_cut,),
+        """DELETE FROM gomoku_rooms
+            WHERE code != ?
+              AND ((status = 'waiting' AND updated_at < ?) OR updated_at < ?)
+              AND NOT EXISTS (
+                SELECT 1 FROM gomoku_players p
+                 WHERE p.room_id = gomoku_rooms.id AND p.last_seen >= ?
+              )""",
+        (OFFICIAL_CODE, waiting_cut, room_cut, waiting_cut),
     )
-    conn.execute("DELETE FROM gomoku_rooms WHERE updated_at < ?", (room_cut,))
     conn.execute(
         "DELETE FROM gomoku_players WHERE room_id NOT IN (SELECT id FROM gomoku_rooms)"
     )
@@ -93,9 +105,11 @@ def _cleanup(conn) -> None:
 
 
 def _room(conn, code: str):
-    row = conn.execute(
-        "SELECT * FROM gomoku_rooms WHERE code = ?", (code.strip().upper(),)
-    ).fetchone()
+    code = code.strip().upper()
+    if code == OFFICIAL_CODE:
+        row = _official_room(conn)
+    else:
+        row = conn.execute("SELECT * FROM gomoku_rooms WHERE code = ?", (code,)).fetchone()
     if row is None:
         fail(404, "room_not_found", "房间不存在或已解散")
     return row
@@ -152,6 +166,7 @@ def _snapshot(conn, room, device_id: int) -> dict[str, Any]:
             "winner": room["winner"],
             "version": room["version"],
             "hasPassword": bool(room["password_hash"]),
+            "official": room["code"] == OFFICIAL_CODE,
             "createdAt": room["created_at"],
             "updatedAt": room["updated_at"],
             "players": [
@@ -177,23 +192,93 @@ def _snapshot(conn, room, device_id: int) -> dict[str, Any]:
     }
 
 
+@contextmanager
+def _room_transaction(request: Request):
+    # 读取座位、轮次与落子后还要写入。先拿写锁，让校验与写入用同一份状态。
+    with db(request) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        yield conn
+
+
 def _bump(conn, room_id: int, **fields: Any) -> None:
-    sets = ", ".join(f"{key} = ?" for key in fields)
-    values = list(fields.values())
+    updates = [f"{key} = ?" for key in fields]
+    updates.extend(("version = version + 1", "updated_at = ?"))
     conn.execute(
-        f"UPDATE gomoku_rooms SET {sets}, version = version + 1, updated_at = ? WHERE id = ?",
-        (*values, _iso(security.now()), room_id),
+        f"UPDATE gomoku_rooms SET {', '.join(updates)} WHERE id = ?",
+        (*fields.values(), _iso(security.now()), room_id),
     )
 
 
 def _new_code(conn) -> str:
     for _ in range(12):
         code = "".join(secrets.choice(_CODE_ALPHABET) for _ in range(6))
-        if conn.execute(
+        if code != OFFICIAL_CODE and conn.execute(
             "SELECT 1 FROM gomoku_rooms WHERE code = ?", (code,)
         ).fetchone() is None:
             return code
     fail(503, "room_code_exhausted", "房间号生成失败，请稍后重试")
+
+
+def _create_room(conn, code: str, device_id: int, nickname: str,
+                 name: str, password_hash: str = ""):
+    now = _iso(security.now())
+    cur = conn.execute(
+        """INSERT INTO gomoku_rooms
+               (code, host_device, name, password_hash, board_size, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)""",
+        (code, device_id, name, password_hash, BOARD_SIZE, now, now),
+    )
+    conn.execute(
+        """INSERT INTO gomoku_players
+               (room_id, device_id, nickname, seat, ready, joined_at, last_seen)
+           VALUES (?, ?, ?, 1, 1, ?, ?)""",
+        (cur.lastrowid, device_id, nickname, now, now),
+    )
+    return _room(conn, code)
+
+
+def _remove_player(conn, room, player) -> bool:
+    room_id = room["id"]
+    conn.execute("DELETE FROM gomoku_players WHERE id = ?", (player["id"],))
+    remaining = _players(conn, room_id)
+    if not remaining:
+        conn.execute("DELETE FROM gomoku_moves WHERE room_id = ?", (room_id,))
+        conn.execute("DELETE FROM gomoku_rooms WHERE id = ?", (room_id,))
+        return True
+    fields: dict[str, Any] = {}
+    if room["host_device"] == player["device_id"]:
+        fields["host_device"] = remaining[0]["device_id"]
+    if room["status"] == "playing":
+        fields.update(status="finished", winner=remaining[0]["seat"])
+    _bump(conn, room_id, **fields)
+    return False
+
+
+def _official_room(conn):
+    room = conn.execute(
+        "SELECT * FROM gomoku_rooms WHERE code = ?", (OFFICIAL_CODE,)
+    ).fetchone()
+    if room is None:
+        return None
+    deadline = _iso(security.now() - timedelta(seconds=OFFICIAL_RECONNECT_SECONDS))
+    for player in _players(conn, room["id"]):
+        if player["last_seen"] < deadline:
+            if _remove_player(conn, room, player):
+                return None
+            room = conn.execute(
+                "SELECT * FROM gomoku_rooms WHERE id = ?", (room["id"],)
+            ).fetchone()
+    return room
+
+
+def _check_opponent(conn, room, device_id: int):
+    players = _players(conn, room["id"])
+    if len(players) != 2:
+        fail(409, "need_players", "至少需要两名玩家")
+    online_cut = _iso(security.now() - timedelta(seconds=ONLINE_SECONDS))
+    if any(p["device_id"] != device_id and p["last_seen"] < online_cut for p in players):
+        fail(409, "opponent_offline", "对手暂时离线")
+    return players
 
 
 # ---------------------------------------------------------------- 接口
@@ -205,8 +290,9 @@ def gomoku_status(
 ) -> dict[str, Any]:
     """多人模式的「服务器检测」。设备令牌有效即视为在线。"""
     require_device(request, authorization)
-    with db(request) as conn:
+    with _room_transaction(request) as conn:
         _cleanup(conn)
+        _official_room(conn)
         lobby = conn.execute(
             "SELECT COUNT(*) AS n FROM gomoku_rooms WHERE status = 'waiting'"
         ).fetchone()["n"]
@@ -229,19 +315,37 @@ def gomoku_rooms(
     authorization: str | None = Header(default=None),
 ) -> dict[str, Any]:
     """大厅：等待中的房间，最新的在前。"""
-    require_device(request, authorization)
-    with db(request) as conn:
+    device = require_device(request, authorization)
+    with _room_transaction(request) as conn:
         _cleanup(conn)
+        official = _official_room(conn)
+        official_players = _players(conn, official["id"]) if official else []
+        playing = conn.execute(
+            "SELECT COUNT(*) AS n FROM gomoku_rooms WHERE status = 'playing'"
+        ).fetchone()["n"]
         rows = conn.execute(
             """SELECT r.*,
                       (SELECT COUNT(*) FROM gomoku_players p WHERE p.room_id = r.id) AS players,
                       (SELECT nickname FROM gomoku_players p
-                        WHERE p.room_id = r.id ORDER BY seat LIMIT 1) AS host_name
+                        WHERE p.room_id = r.id AND p.device_id = r.host_device) AS host_name
                  FROM gomoku_rooms r
-                WHERE r.status = 'waiting'
-                ORDER BY r.created_at DESC LIMIT 50"""
+                WHERE r.status = 'waiting' AND r.code != ?
+                ORDER BY r.created_at DESC LIMIT 50""",
+            (OFFICIAL_CODE,),
         ).fetchall()
     return {
+        "playingRooms": playing,
+        "officialRoom": {
+            "code": OFFICIAL_CODE,
+            "name": OFFICIAL_NAME,
+            "host": next((p["nickname"] for p in official_players
+                          if official and p["device_id"] == official["host_device"]), ""),
+            "players": len(official_players),
+            "joined": any(p["device_id"] == device["id"] for p in official_players),
+            "capacity": 2,
+            "hasPassword": False,
+            "status": official["status"] if official else "waiting",
+        },
         "rooms": [
             {
                 "code": row["code"],
@@ -269,33 +373,10 @@ async def create_gomoku_room(
     name = _text(body.get("name"), 20, f"{nickname}的房间")
     password = _text(body.get("password"), 64)
     cfg = config(request)
-    now = _iso(security.now())
-    with db(request) as conn:
+    password_hash = security.token_hash(password, cfg.token_secret) if password else ""
+    with _room_transaction(request) as conn:
         _cleanup(conn)
-        code = _new_code(conn)
-        cur = conn.execute(
-            """INSERT INTO gomoku_rooms
-                   (code, host_device, name, password_hash, board_size, status,
-                    turn, winner, version, created_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, 'waiting', 1, 0, 1, ?, ?)""",
-            (
-                code,
-                device["id"],
-                name,
-                security.token_hash(password, cfg.token_secret) if password else "",
-                BOARD_SIZE,
-                now,
-                now,
-            ),
-        )
-        room_id = cur.lastrowid
-        conn.execute(
-            """INSERT INTO gomoku_players
-                   (room_id, device_id, nickname, seat, ready, joined_at, last_seen)
-               VALUES (?, ?, ?, 1, 1, ?, ?)""",
-            (room_id, device["id"], nickname, now, now),
-        )
-        room = _room(conn, code)
+        room = _create_room(conn, _new_code(conn), device["id"], nickname, name, password_hash)
         return _snapshot(conn, room, device["id"])
 
 
@@ -309,9 +390,16 @@ async def join_gomoku_room(
     body = await _json(request)
     nickname = _nickname(body.get("nickname"))
     cfg = config(request)
-    with db(request) as conn:
+    with _room_transaction(request) as conn:
         _cleanup(conn)
-        room = _room(conn, code)
+        official = code.strip().upper() == OFFICIAL_CODE
+        if official:
+            room = _official_room(conn)
+            if room is None:
+                room = _create_room(conn, OFFICIAL_CODE, device["id"], nickname, OFFICIAL_NAME)
+                return _snapshot(conn, room, device["id"])
+        else:
+            room = _room(conn, code)
         existing = _player(conn, room["id"], device["id"])
         if existing is not None:
             conn.execute(
@@ -328,9 +416,16 @@ async def join_gomoku_room(
                 security.token_hash(given, cfg.token_secret),
             ):
                 fail(403, "wrong_password", "房间密码不正确")
-        if room["status"] != "waiting":
-            fail(409, "room_started", "房间已开始对局")
         players = _players(conn, room["id"])
+        if official and len(players) == 2:
+            fail(409, "room_full", "房间已满")
+        if official and room["status"] == "finished":
+            # 上局结果保留到补位，换了对手后双方重新确认准备。
+            conn.execute("DELETE FROM gomoku_moves WHERE room_id = ?", (room["id"],))
+            conn.execute("UPDATE gomoku_players SET ready = 0 WHERE room_id = ?", (room["id"],))
+            _bump(conn, room["id"], status="waiting", turn=1, winner=0)
+        elif room["status"] != "waiting":
+            fail(409, "room_started", "房间已开始对局")
         taken = {p["seat"] for p in players}
         seat = next((s for s in (1, 2) if s not in taken), 0)
         if seat == 0:
@@ -342,12 +437,8 @@ async def join_gomoku_room(
                VALUES (?, ?, ?, ?, 0, ?, ?)""",
             (room["id"], device["id"], nickname, seat, now, now),
         )
-        conn.execute(
-            "UPDATE gomoku_rooms SET updated_at = ? WHERE id = ?",
-            (now, room["id"]),
-        )
-        room = _room(conn, code)
-        return _snapshot(conn, room, device["id"])
+        _bump(conn, room["id"])
+        return _snapshot(conn, _room(conn, code), device["id"])
 
 
 @router.get("/api/v1/gomoku/rooms/{code}")
@@ -357,14 +448,15 @@ def gomoku_room_state(
     authorization: str | None = Header(default=None),
 ) -> dict[str, Any]:
     device = require_device(request, authorization)
-    with db(request) as conn:
+    with _room_transaction(request) as conn:
         room = _room(conn, code)
         player = _player(conn, room["id"], device["id"])
-        if player is not None:
-            conn.execute(
-                "UPDATE gomoku_players SET last_seen = ? WHERE id = ?",
-                (_iso(security.now()), player["id"]),
-            )
+        if player is None:
+            fail(403, "not_in_room", "你不在这个房间里")
+        conn.execute(
+            "UPDATE gomoku_players SET last_seen = ? WHERE id = ?",
+            (_iso(security.now()), player["id"]),
+        )
         return _snapshot(conn, room, device["id"])
 
 
@@ -376,8 +468,10 @@ async def ready_gomoku_room(
 ) -> dict[str, Any]:
     device = require_device(request, authorization)
     body = await _json(request)
-    ready = bool(body.get("ready", True))
-    with db(request) as conn:
+    ready = body.get("ready", True)
+    if not isinstance(ready, bool):
+        fail(400, "invalid_ready", "准备状态无效")
+    with _room_transaction(request) as conn:
         room = _room(conn, code)
         player = _player(conn, room["id"], device["id"])
         if player is None:
@@ -388,8 +482,8 @@ async def ready_gomoku_room(
             "UPDATE gomoku_players SET ready = ?, last_seen = ? WHERE id = ?",
             (1 if ready else 0, _iso(security.now()), player["id"]),
         )
-        room = _room(conn, code)
-        return _snapshot(conn, room, device["id"])
+        _bump(conn, room["id"])
+        return _snapshot(conn, _room(conn, code), device["id"])
 
 
 @router.post("/api/v1/gomoku/rooms/{code}/start")
@@ -399,15 +493,13 @@ def start_gomoku_room(
     authorization: str | None = Header(default=None),
 ) -> dict[str, Any]:
     device = require_device(request, authorization)
-    with db(request) as conn:
+    with _room_transaction(request) as conn:
         room = _room(conn, code)
         if room["host_device"] != device["id"]:
             fail(403, "not_host", "只有房主可以开始对局")
         if room["status"] != "waiting":
             fail(409, "room_started", "房间已开始对局")
-        players = _players(conn, room["id"])
-        if len(players) < 2:
-            fail(409, "need_players", "至少需要两名玩家")
+        players = _check_opponent(conn, room, device["id"])
         if any(not p["ready"] for p in players):
             fail(409, "not_ready", "还有玩家没有准备")
         conn.execute("DELETE FROM gomoku_moves WHERE room_id = ?", (room["id"],))
@@ -428,7 +520,7 @@ async def gomoku_move(
     y = _int(body.get("y"))
     if x is None or y is None:
         fail(400, "invalid_move", "落子坐标必须是整数")
-    with db(request) as conn:
+    with _room_transaction(request) as conn:
         room = _room(conn, code)
         player = _player(conn, room["id"], device["id"])
         if player is None:
@@ -469,12 +561,13 @@ def restart_gomoku_room(
     authorization: str | None = Header(default=None),
 ) -> dict[str, Any]:
     device = require_device(request, authorization)
-    with db(request) as conn:
+    with _room_transaction(request) as conn:
         room = _room(conn, code)
         if room["host_device"] != device["id"]:
             fail(403, "not_host", "只有房主可以重开")
         if room["status"] != "finished":
             fail(409, "not_finished", "对局还没结束")
+        _check_opponent(conn, room, device["id"])
         conn.execute("DELETE FROM gomoku_moves WHERE room_id = ?", (room["id"],))
         _bump(conn, room["id"], status="playing", turn=1, winner=0)
         room = _room(conn, code)
@@ -488,28 +581,10 @@ def leave_gomoku_room(
     authorization: str | None = Header(default=None),
 ) -> dict[str, Any]:
     device = require_device(request, authorization)
-    with db(request) as conn:
+    with _room_transaction(request) as conn:
         room = _room(conn, code)
         player = _player(conn, room["id"], device["id"])
         if player is None:
             return {"left": True, "closed": False, "room": None}
-        conn.execute("DELETE FROM gomoku_players WHERE id = ?", (player["id"],))
-        remaining = _players(conn, room["id"])
-        closed = not remaining
-        if closed:
-            conn.execute("DELETE FROM gomoku_moves WHERE room_id = ?", (room["id"],))
-            conn.execute("DELETE FROM gomoku_rooms WHERE id = ?", (room["id"],))
-        else:
-            fields: dict[str, Any] = {}
-            if room["host_device"] == device["id"]:
-                fields["host_device"] = remaining[0]["device_id"]
-            if room["status"] == "playing":
-                fields.update(status="finished", winner=remaining[0]["seat"])
-            if fields:
-                _bump(conn, room["id"], **fields)
-            else:
-                conn.execute(
-                    "UPDATE gomoku_rooms SET updated_at = ? WHERE id = ?",
-                    (_iso(security.now()), room["id"]),
-                )
+        closed = _remove_player(conn, room, player)
     return {"left": True, "closed": closed, "room": None}

@@ -23,7 +23,9 @@ import os
 import sys
 import tempfile
 import traceback
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _ROOT not in sys.path:
@@ -32,11 +34,11 @@ if _ROOT not in sys.path:
 from fastapi import FastAPI  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
-from app import db, gomoku  # noqa: E402
+from app import db, gomoku, security  # noqa: E402
 from app.config import Config  # noqa: E402
 
-#: 当前请求「是谁」。require_device 在测试里被换成就读这个。
-_CURRENT = {"id": 1}
+def _token(device: int) -> str:
+    return f"local-gomoku-test-device-{device}"
 
 
 def _app() -> TestClient:
@@ -47,14 +49,24 @@ def _app() -> TestClient:
     app.state.config = cfg
     app.state.db = db.DB(cfg.db_path)
     app.include_router(gomoku.router)
-    _CURRENT["id"] = 1
-    gomoku.require_device = lambda request, authorization: {"id": _CURRENT["id"]}
+    now = security.iso()
+    with app.state.db as conn:
+        for device in (1, 2, 3):
+            conn.execute(
+                """INSERT INTO devices
+                       (id, installation_id, public_key, device_serial, created_at, last_seen)
+                   VALUES (?, ?, ?, ?, ?, ?)""",
+                (device, f"sim-install-{device}", "local-test", f"sim-{device}", now, now),
+            )
+            conn.execute(
+                "INSERT INTO device_tokens (device_id, token_hash, created_at) VALUES (?, ?, ?)",
+                (device, security.token_hash(_token(device), cfg.token_secret), now),
+            )
     return TestClient(app)
 
 
 def _as(client: TestClient, device: int) -> TestClient:
-    _CURRENT["id"] = device
-    return client
+    return TestClient(client.app, headers={"Authorization": f"Device {_token(device)}"})
 
 
 def _create(client: TestClient, **extra) -> dict:
@@ -221,6 +233,151 @@ def test_leave() -> None:
     assert state["me"]["host"] is True  # 房主转给剩下的人
     assert _as(client, 2).post(f"/api/v1/gomoku/rooms/{code}/leave").status_code == 200
     assert _as(client, 1).get(f"/api/v1/gomoku/rooms/{code}").status_code == 404
+
+
+def test_device_identity_and_versions() -> None:
+    client = _app()
+    assert client.get("/api/v1/gomoku/status").status_code == 401
+    assert _as(client, 1).get("/api/v1/gomoku/status").status_code == 200
+    created = _create(client, password="dummy-room")
+    code = created["code"]
+    path = f"/api/v1/gomoku/rooms/{code}"
+    guest = _as(client, 2)
+    host = _as(client, 1)
+    assert guest.get(path).status_code == 403
+    assert guest.post(f"{path}/join", json={"password": "wrong"}).status_code == 403
+    joined = guest.post(f"{path}/join", json={"password": "dummy-room"}).json()["room"]
+    assert joined["version"] > created["version"]
+    assert joined["me"]["seat"] == 2
+    assert guest.post(f"{path}/ready", json={"ready": "false"}).status_code == 400
+    ready = guest.post(f"{path}/ready", json={"ready": True}).json()["room"]
+    assert ready["version"] > joined["version"]
+    assert host.get(path).json()["room"]["version"] == ready["version"]
+    assert guest.post(f"{path}/leave").status_code == 200
+    assert guest.get(path).status_code == 403
+    assert host.get(path).json()["room"]["version"] > ready["version"]
+
+
+def test_concurrent_moves_and_no_restart_without_opponent() -> None:
+    client = _app()
+    code = _create(client)["code"]
+    _join(client, code)
+    _ready(client, code, 2)
+    assert _start(client, code) == 200
+    barrier = Barrier(2)
+
+    def first_move(x: int) -> int:
+        barrier.wait(timeout=5)
+        return _move(client, code, 1, x, 7)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert sorted(pool.map(first_move, (7, 8))) == [200, 409]
+    path = f"/api/v1/gomoku/rooms/{code}"
+    host = _as(client, 1)
+    assert len(host.get(path).json()["room"]["moves"]) == 1
+    assert _as(client, 2).post(f"{path}/leave").status_code == 200
+    finished = host.get(path).json()["room"]
+    assert finished["status"] == "finished" and finished["winner"] == 1
+    restart = host.post(f"{path}/restart")
+    assert restart.status_code == 409
+    assert restart.json()["detail"]["code"] == "need_players"
+    assert host.get(path).json()["room"]["moves"] == finished["moves"]
+
+
+def test_official_room_can_be_reused_after_exit_or_timeout() -> None:
+    client = _app()
+    host, guest, newcomer = [_as(client, n) for n in (1, 2, 3)]
+    root = "/api/v1/gomoku/rooms"
+    path = f"{root}/{gomoku.OFFICIAL_CODE}"
+
+    empty = host.get(root).json()
+    assert empty["officialRoom"]["players"] == 0
+    assert empty["officialRoom"]["code"] == gomoku.OFFICIAL_CODE
+    assert empty["rooms"] == []
+    first = host.post(path.lower() + "/join", json={"nickname": "甲"}).json()["room"]
+    assert first["official"] and not first["hasPassword"]
+    assert first["me"]["host"] and first["me"]["seat"] == 1
+    second = guest.post(f"{path}/join", json={"nickname": "乙"}).json()["room"]
+    assert second["me"]["seat"] == 2
+    assert newcomer.post(f"{path}/join", json={}).status_code == 409
+    assert host.get(root).json()["officialRoom"]["players"] == 2
+    _ready(client, gomoku.OFFICIAL_CODE, 2)
+    assert _start(client, gomoku.OFFICIAL_CODE) == 200
+    assert _move(client, gomoku.OFFICIAL_CODE, 1, 7, 7) == 200
+
+    assert guest.post(f"{path}/leave").status_code == 200
+    assert host.get(path).json()["room"]["winner"] == 1
+    swapped = newcomer.post(f"{path}/join", json={}).json()["room"]
+    assert swapped["status"] == "waiting" and not swapped["moves"]
+    assert swapped["version"] > second["version"]
+    assert all(not player["ready"] for player in swapped["players"])
+
+    # 掉线超过宽限期后，仍在线的一方保留，过期座位可以重新加入。
+    with client.app.state.db as conn:
+        conn.execute(
+            """UPDATE gomoku_players SET last_seen = '2000-01-01T00:00:00Z'
+               WHERE device_id = 3"""
+        )
+    still_here = host.get(path).json()["room"]
+    assert len(still_here["players"]) == 1
+    assert guest.post(f"{path}/join", json={}).status_code == 200
+    assert host.post(f"{path}/leave").status_code == 200
+    assert guest.post(f"{path}/leave").status_code == 200
+    assert host.get(root).json()["officialRoom"]["players"] == 0
+
+
+def test_official_play_rejoin_finish_restart_and_expire() -> None:
+    client = _app()
+    host, guest, other = [_as(client, n) for n in (1, 2, 3)]
+    root = "/api/v1/gomoku/rooms"
+    code = gomoku.OFFICIAL_CODE
+    path = f"{root}/{code}"
+    assert _join(client, code, 1)["status"] == 200
+    assert _join(client, code)["status"] == 200
+    assert _ready(client, code, 2) == 200
+    assert _start(client, code) == 200
+    lobby = other.get(root).json()
+    assert not lobby["officialRoom"]["joined"] and lobby["playingRooms"] == 1
+    assert host.get(root).json()["officialRoom"]["joined"]
+    assert other.get(path).status_code == 403
+    for x in range(4):
+        assert _move(client, code, 1, x, 6) == 200
+        assert _move(client, code, 2, x, 7) == 200
+    resumed = _join(client, code)["room"]
+    assert len(resumed["moves"]) == 8 and resumed["me"]["seat"] == 2
+    assert _move(client, code, 1, 4, 6) == 200
+    final = guest.get(path).json()["room"]
+    assert final["winner"] == 1 and len(final["moves"]) == 9
+    assert guest.post(path + "/restart").status_code == 403
+    new = host.post(path + "/restart").json()["room"]
+    assert new["turn"] == 1 and not new["moves"] and not new["winner"]
+    assert new["version"] > final["version"]
+    # 活跃房间不会因为总时长超限而解散。
+    with client.app.state.db as conn:
+        conn.execute("UPDATE gomoku_rooms SET updated_at = '2000-01-01T00:00:00Z'")
+    assert other.get(root).json()["officialRoom"]["players"] == 2
+    with client.app.state.db as conn:
+        conn.execute("UPDATE gomoku_players SET last_seen = '2000-01-01T00:00:00Z'")
+    assert host.get(path).status_code == 404
+    assert _move(client, code, 1, 0, 0) == 404
+    replacement = _join(client, code, 3)["room"]
+    assert replacement["me"]["host"] and replacement["me"]["seat"] == 1
+    assert len(replacement["players"]) == 1 and not replacement["moves"]
+
+
+def test_official_simultaneous_join() -> None:
+    client = _app()
+    barrier = Barrier(3)
+
+    def join(device: int):
+        barrier.wait(timeout=5)
+        return _join(client, gomoku.OFFICIAL_CODE, device)
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        results = list(pool.map(join, (1, 2, 3)))
+    assert sorted(r["status"] for r in results) == [200, 200, 409]
+    seats = [r["room"]["me"]["seat"] for r in results if r["room"]]
+    assert sorted(seats) == [1, 2]
 
 
 # ---------------------------------------------------------------- runner
