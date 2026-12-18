@@ -97,15 +97,40 @@ def overview(conn: sqlite3.Connection, content_dir) -> dict[str, Any]:
     }
 
 
+def _base_version(version: str) -> str:
+    """把精确版本收敛为版本号：1.2.0+88 → 1.2.0（只去掉 + 构建信息）。"""
+    text = str(version or "").strip()
+    if not text:
+        return "未知"
+    base = text.split("+", 1)[0].strip()
+    return base or text
+
+
 def breakdown(conn: sqlite3.Connection, column: str, limit: int = 8) -> list[dict[str, Any]]:
     if column not in ("app_version", "platform"):
         raise ValueError("unsupported column")
     rows = conn.execute(
         f"""SELECT COALESCE(NULLIF({column}, ''), '未知') AS name, COUNT(*) AS value
-            FROM devices WHERE {_NOT_REMOVED} GROUP BY name ORDER BY value DESC LIMIT ?""",
-        (limit,),
+            FROM devices WHERE {_NOT_REMOVED} GROUP BY name"""
     ).fetchall()
-    return [dict(r) for r in rows]
+    limit = max(0, int(limit))
+    if column == "platform":
+        ordered = sorted((dict(r) for r in rows), key=lambda r: (-r["value"], str(r["name"])))
+        return ordered[:limit]
+    # 版本按「版本号」收敛统计：先汇总所有精确版本，再按版本号合并、截断，
+    # 避免 SQL 的 LIMIT 先截掉同一版本号下的其他构建号。
+    groups: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        exact = str(row["name"])
+        base = _base_version(exact)
+        group = groups.setdefault(base, {"name": base, "value": 0, "details": []})
+        count = int(row["value"])
+        group["value"] += count
+        group["details"].append({"name": exact, "value": count})
+    ordered = sorted(groups.values(), key=lambda g: (-g["value"], g["name"]))
+    for group in ordered:
+        group["details"].sort(key=lambda d: (-d["value"], d["name"]))
+    return ordered[:limit]
 
 
 def app_ratings(conn: sqlite3.Connection) -> dict[str, Any]:

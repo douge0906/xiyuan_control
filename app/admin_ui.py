@@ -148,6 +148,30 @@ ADMIN_HTML = r"""<!doctype html>
   .track{background:#F2F1F7;height:7px;border-radius:4px;overflow:hidden}
   .track i{display:block;height:100%;background:var(--accent);opacity:.65;border-radius:4px}
   .row .v{text-align:right;font-size:var(--fs-sm);font-variant-numeric:tabular-nums;color:var(--sub)}
+  /* 版本分布：按版本号收敛，展开查看精确 ver */
+  .ver-group{margin:7px 0}
+  .ver-group summary{list-style:none}
+  .ver-group summary::-webkit-details-marker{display:none}
+  .ver-summary{margin:0;padding:2px 0;cursor:pointer;border-radius:6px}
+  .ver-summary::marker{content:""}
+  .ver-summary:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+  .ver-summary:hover .k,.ver-summary:hover .v{color:var(--ink)}
+  .ver-summary .k{display:flex;align-items:center;gap:6px;min-width:0}
+  .ver-caret{display:inline-block;width:10px;flex:none;font-size:10px;line-height:1;
+             color:var(--sub);transition:transform .15s}
+  .ver-group[open] .ver-caret{transform:rotate(90deg)}
+  .ver-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .ver-details{margin:5px 0 9px 16px;padding:2px 0 2px 10px;
+               border-left:2px solid var(--line-soft)}
+  .ver-detail{display:grid;grid-template-columns:1fr 1fr 44px;gap:10px;align-items:center;
+              margin:5px 0}
+  .ver-detail .k{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;
+                 font-size:var(--fs-xs);color:var(--sub);overflow:hidden;
+                 text-overflow:ellipsis;white-space:nowrap}
+  .ver-detail .track{height:5px}
+  .ver-detail .track i{opacity:.5}
+  .ver-detail .v{text-align:right;font-size:var(--fs-xs);color:var(--sub);
+                 font-variant-numeric:tabular-nums}
 
   /* ---------- 表格 ---------- */
   /* 滚动容器统一用 .table-wrap，不再各处内联 overflow/max-height */
@@ -443,7 +467,11 @@ ADMIN_HTML = r"""<!doctype html>
         </details>
       </div>
       <div class="cols">
-        <div class="panel"><div class="hd"><h3>版本分布</h3></div><div id="versions"></div></div>
+        <div class="panel">
+          <div class="hd"><h3>版本分布</h3><span class="muted">点击展开 ver 明细</span></div>
+          <div id="versions"></div>
+          <p class="panel-note">按版本号汇总（如 1.2.0+88 归入 1.2.0），展开查看精确 ver 分布；不含归档设备。</p>
+        </div>
         <div class="panel"><div class="hd"><h3>平台分布</h3></div><div id="platforms"></div></div>
       </div>
       <div class="panel">
@@ -798,7 +826,7 @@ async function boot(){
         openInbox(target);
       }
     }
-    renderBars('versions', ov.versions);
+    renderVersions(ov.versions);
     renderBars('platforms', ov.platforms);
     loadHours(selectedDay);
     try {
@@ -860,6 +888,31 @@ function renderBars(id, items){
     `<div class="row"><span class="k">${esc(id === 'platforms' ? platformLabel(i.name) : i.name)}</span>
       <span class="track"><i style="width:${Math.round(i.value/top*100)}%"></i></span>
       <span class="v">${i.value}</span></div>`).join('');
+}
+
+/// 版本分布：顶层按版本号汇总，点开看各精确 ver（含构建号）的数量。
+function renderVersions(items){
+  if(!items || !items.length){ $('versions').innerHTML = '<div class="empty">暂无版本数据</div>'; return; }
+  const top = Math.max(...items.map(i => Number(i.value) || 0)) || 1;
+  $('versions').innerHTML = items.map(g => {
+    const total = Number(g.value) || 0;
+    const details = Array.isArray(g.details) ? g.details : [];
+    const rows = details.map(d => {
+      const n = Number(d.value) || 0;
+      const w = total ? Math.max(1, Math.round(n / total * 100)) : 0;
+      return `<div class="ver-detail"><span class="k" title="${esc(d.name)}">${esc(d.name)}</span>
+        <span class="track"><i style="width:${w}%"></i></span>
+        <span class="v">${fmt(n)}</span></div>`;
+    }).join('');
+    return `<details class="ver-group">
+      <summary class="row ver-summary" title="展开 ${esc(g.name)} 的精确 ver 分布">
+        <span class="k"><span class="ver-caret" aria-hidden="true">▸</span><span class="ver-name">${esc(g.name)}</span></span>
+        <span class="track"><i style="width:${Math.max(1, Math.round(total / top * 100))}%"></i></span>
+        <span class="v">${fmt(total)}</span>
+      </summary>
+      <div class="ver-details">${rows || '<div class="muted">暂无精确版本</div>'}</div>
+    </details>`;
+  }).join('');
 }
 
 function renderChart(items){
